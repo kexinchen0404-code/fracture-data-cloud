@@ -10,9 +10,11 @@ import subprocess
 import tempfile
 import time
 from collections import defaultdict
+from datetime import datetime, timezone
 
 from bcer_bulk import REPORT, parameter_candidates, revision, stage_label, vector_features
 from bcer_client import BCERClient
+import private_report_store as store
 
 STAGE = re.compile(r"\b(?:frac(?:ture)?\s+stage|stage\s*#|interval\s*#)\s*[:#-]?\s*(\d+(?:\.\d+)?)\b",re.I)
 CLUSTER = re.compile(r"\b(?:perforated\s+(\d+)\s*/\s*(\d+)\s+proposed\s+clusters|(?:number\s+of\s+(?:perforation\s+)?clusters|cluster\s+count)\s*[:=]\s*(\d+))\b",re.I)
@@ -103,11 +105,16 @@ def main():
     p.add_argument("--queue",default="wells.csv.gz")
     p.add_argument("--database",default="pages.sqlite")
     p.add_argument("--seconds",type=int,default=17300)
+    p.add_argument("--probe",action="store_true")
     args=p.parse_args()
-    if Path("held-source-hashes.txt").is_file():
-        BLOCKED.update(Path("held-source-hashes.txt").read_text().split())
-    with gzip.open(args.queue,"rt",encoding="utf8",newline="") as fp:
-        work=[r for r in csv.DictReader(fp) if int(r["group"])==args.group]
+    config=store.get("scope")
+    if not config:raise ValueError("Missing source exception manifest")
+    BLOCKED.update(config["held_sha256"])
+    retired=set(config["superseded_paths"])
+    if args.probe:
+        work=[config["probe"]]
+    else:
+        work=[dict(path=path,wa=wa) for path,wa in store.get("queue/"+str(args.group))]
     if not work:raise ValueError("empty group")
     db=sqlite3.connect(args.database)
     db.executescript("""create table if not exists wells(path text primary key, state text);
@@ -123,15 +130,22 @@ def main():
     client.login()
     start=time.monotonic()
     total=0
+    summaries=[]
     for row in work:
         if time.monotonic()-start>=args.seconds:break
         folder,wa=row["path"],row["wa"]
-        if db.execute("select 1 from wells where path=? and state='complete'",(folder,)).fetchone():continue
+        well_key="well/"+wa
+        existing=store.get(well_key) if not args.probe else None
+        if existing and existing["state"]=="complete" and existing["folder"]==folder:
+            with db:db.execute("insert or replace into wells values(?,?)",(folder,"complete"))
+            continue
         versions=defaultdict(list)
         for f in client.list_folder(folder):
             if not f.get("IsFolder") and f["Name"].lower().endswith(".pdf") and REPORT.search(f["Name"]):
+                if f["full_path"] in retired and client.iso_date(f["LastModified"])==config["superseded_paths"][f["full_path"]]:continue
                 family,key=revision(f)
-                versions[family].append((key[:2],f))
+                family=re.sub(r"(?:[ _-]+RESUBMIT(?:TED)?|(?<=\d)V\d+)(?=\.PDF$)","",family)
+                versions[family].append((key[0],f))
         current={f["full_path"] for items in versions.values() for key,f in items if key==max(k for k,_ in items)}
         with db:
             for (previous,) in db.execute("select path from reports where wa=?",(wa,)).fetchall():
@@ -139,6 +153,7 @@ def main():
                     for table in ("evidence","points","pages","reports"):
                         db.execute("delete from "+table+" where path=?",(previous,))
         finished=True
+        file_refs=[]
         for family,items in sorted(versions.items()):
             if time.monotonic()-start>=args.seconds:
                 finished=False
@@ -146,14 +161,27 @@ def main():
             latest=max(key for key,f in items)
             for key,f in items:
                 if key!=latest:continue
+                if args.probe and f["Name"]!=row["file"]:continue
                 path=f["full_path"];mtime=client.iso_date(f["LastModified"])
+                ref=store.version(f,client)
+                if sum(k==latest for k,_ in items)==1:
+                    saved=store.get(ref)
+                    if saved and saved["state"] in ("processed","known_damaged_source"):
+                        with db:db.execute("insert or replace into reports values(?,?,?,?,?,?)",(path,wa,mtime,saved["source_sha256"],saved["page_count"],saved["state"]))
+                        file_refs.append([ref,saved["state"]]);summaries.append(saved);continue
                 prior=db.execute("select mtime,state from reports where path=?",(path,)).fetchone()
-                if prior and prior[0]==mtime and prior[1] in ("processed","known_damaged_source","revision_tie"):continue
+                if prior and prior[0]==mtime and prior[1] in ("processed","known_damaged_source","revision_tie"):
+                    # A local receipt alone does not establish a successful remote write.
+                    saved=store.get(ref)
+                    if saved and saved["state"]==prior[1]:
+                        file_refs.append([ref,saved["state"]]);summaries.append(saved);continue
                 if sum(k==latest for k,_ in items)>1:
                     with db:
                         for table in ("evidence","points","pages"):
                             db.execute("delete from "+table+" where path=?",(path,))
                         db.execute("insert or replace into reports values(?,?,?,?,?,?)",(path,wa,mtime,None,None,"revision_tie"))
+                    summaries.append(store.save_report(db,f,client,wa,None,0,"revision_tie"))
+                    file_refs.append([ref,"revision_tie"])
                     continue
                 try:
                     with db,tempfile.TemporaryDirectory() as scratch:
@@ -167,14 +195,29 @@ def main():
                         for table in ("evidence","points","pages"):
                             db.execute("delete from "+table+" where path=?",(path,))
                         db.execute("insert or replace into reports values(?,?,?,?,?,?)",(path,wa,mtime,None,None,"retry_"+type(exc).__name__))
+                    file_refs.append([ref,"retry_"+type(exc).__name__])
+                else:
+                    summaries.append(store.save_report(db,f,client,wa,digest,n,state))
+                    file_refs.append([ref,state])
                 total+=1
                 if total%20==0:print("Reports attempted",total,flush=True)
         with db:db.execute("insert or replace into wells values(?,?)",(folder,"complete" if finished else "incomplete"))
+        if args.probe:
+            if len(file_refs)!=1 or file_refs[0][1]!="processed":raise RuntimeError("Real report probe incomplete")
+            real=store.get(file_refs[0][0])
+            if real["source_sha256"]!=row["sha256"] or not real["counts"]["evidence"]:raise ValueError("Source identity or measurement verification failed")
+            store.write([("verified-first-report",real)])
+        else:
+            store.write([(well_key,dict(wa=wa,folder=folder,state="complete" if finished else "incomplete",reports=file_refs,checked_at=datetime.now(timezone.utc).isoformat()))])
     complete=db.execute("select count(*) from wells where state='complete'").fetchone()[0]
-    summary=dict(group=args.group,queued_wells=len(work),checked_wells=complete,report_states=dict(db.execute("select state,count(*) from reports group by state")),page_states=dict(db.execute("select source,count(*) from pages group by source")),evidence=db.execute("select count(*) from evidence").fetchone()[0])
+    summary=dict(group=args.group,queued_wells=len(work),checked_wells=complete,report_states=dict(db.execute("select state,count(*) from reports group by state")),page_states_this_job=dict(db.execute("select source,count(*) from pages group by source")),evidence_this_job=db.execute("select count(*) from evidence").fetchone()[0],reports_confirmed_this_pass=len(summaries),evidence_confirmed_this_pass=sum(r["counts"]["evidence"] for r in summaries),scope="page extraction receipts; parameter identity and chart calibration may still require review")
     db.close()
     Path("group-summary.json").write_text(json.dumps(summary))
     print("GROUP_SUMMARY",json.dumps(summary),flush=True)
+    if not args.probe:
+        store.write([("progress/"+str(args.group),summary)])
+        if complete!=len(work):raise SystemExit(2)
 
 
 if __name__=="__main__":main()
+
