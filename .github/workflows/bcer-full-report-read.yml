@@ -1,0 +1,81 @@
+name: Read BCER reports into private research catalog
+on:
+  push:
+    branches: ['codex/bcer-all-wells']
+    paths: ['.github/workflows/bcer-full-report-read.yml', 'cloud/full_read_request.txt']
+  workflow_dispatch:
+concurrency:
+  group: bcer-private-full-report-read
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+env:
+  TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      groups: ${{ steps.queue.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore the previously indexed complete well queue
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 44544749226
+          name: current-well-queue
+      - id: queue
+        name: Store and read back private queue
+        run: |
+          python cloud/private_report_store.py
+          python - <<'PY'
+          import json,os,sys
+          sys.path.insert(0,'cloud')
+          import private_report_store as store
+          inventory=store.get('inventory')
+          scope=store.get('scope')
+          assert inventory['well_directories']==scope['expected_well_directories']==23702
+          assert inventory['groups']==128
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('groups='+json.dumps(list(range(128)))+'\n')
+          print('PRIVATE_QUEUE_READBACK',inventory['well_directories'])
+          PY
+      - name: Install report readers
+        run: |
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12'
+          command -v tesseract && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils)
+      - name: Extract an existing real report and verify private readback
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          OMP_THREAD_LIMIT: 1
+        run: python -u cloud/read_report_pages.py --group 0 --probe --seconds 1800
+  read:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: ${{ fromJSON(needs.verify.outputs.groups) }}
+    env:
+      GROUP: ${{ matrix.group }}
+      OMP_THREAD_LIMIT: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install report readers
+        run: |
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12'
+          command -v tesseract && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils)
+      - name: Read current text and scanned pages with per-report private checkpoints
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+        run: python -u cloud/read_report_pages.py --group "$GROUP" --seconds 16500
+
