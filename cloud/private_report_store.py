@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 PROJECT="bcer-fracturing-all-wells"
-PREFIX="full-read/20261125/"
+PREFIX="full-read/20261130/"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -79,7 +79,7 @@ def store_queue():
     groups=[[] for _ in range(128)]
     for r in rows:groups[int(r["group"])].append([r["path"],r["wa"]])
     write([("queue/"+str(i),g) for i,g in enumerate(groups)])
-    write([("inventory",dict(well_directories=len(rows),groups=len(groups),checked_at=datetime.now(timezone.utc).isoformat()))])
+    write([("inventory",dict(well_directories=len(rows),groups=len(groups),queue_sha256=hashlib.sha256(Path("wells.csv.gz").read_bytes()).hexdigest(),checked_at=datetime.now(timezone.utc).isoformat()))])
     print("Verified private well inventory",len(rows),flush=True)
 
 
@@ -105,3 +105,4 @@ def save_report(db,record,client,wa,receipt,pages,state):
 
 
 if __name__=="__main__":store_queue()
+
