@@ -56,6 +56,17 @@ def ocr(page):
     return proc.stdout.decode("utf8","replace"),"ocr"
 
 
+def fallback_ocr(path, page_number):
+    # A malformed MuPDF graphic or a slow 250-dpi page need not lose the report.
+    with tempfile.TemporaryDirectory() as folder:
+        target=Path(folder)/"page"
+        render=subprocess.run(["pdftoppm","-f",str(page_number),"-l",str(page_number),"-r","180","-gray","-singlefile","-png",str(path),str(target)],capture_output=True,timeout=120)
+        if render.returncode:raise ValueError("fallback_page_render_failed")
+        proc=subprocess.run(["tesseract",str(target.with_suffix('.png')),"stdout","-l","eng","--psm","3"],capture_output=True,timeout=120)
+        if proc.returncode:raise ValueError("fallback_page_ocr_failed")
+        return proc.stdout.decode("utf8","replace"),"ocr"
+
+
 def read_pdf(db,wa,record,client,path):
     import pymupdf
     receipt=client.download(record,path)
@@ -64,16 +75,22 @@ def read_pdf(db,wa,record,client,path):
     with pymupdf.open(path) as pdf:
         if not len(pdf) or pdf.needs_pass:
             raise ValueError("unreadable_page_tree")
-        for pg,page in enumerate(pdf,1):
-            body=page.get_text("text",sort=True)
-            # Poppler layout keeps the columns of executed perforation tables.
-            if re.search(r"Cluster\s*#|Perforated\s+\d",body,re.I):
-                layout=subprocess.run(["pdftotext","-f",str(pg),"-l",str(pg),"-layout","-enc","UTF-8",str(path),"-"],capture_output=True,timeout=90)
-                if not layout.returncode:
-                    body=layout.stdout.decode("utf8","replace")
-            source="native_text"
-            if len(re.sub(r"\s","",body))<40:
-                body,source=ocr(page)
+        for pg in range(1,len(pdf)+1):
+            try:
+                page=pdf[pg-1]
+                body=page.get_text("text",sort=True)
+                # Poppler layout keeps the columns of executed perforation tables.
+                if re.search(r"Cluster\s*#|Perforated\s+\d",body,re.I):
+                    layout=subprocess.run(["pdftotext","-f",str(pg),"-l",str(pg),"-layout","-enc","UTF-8",str(path),"-"],capture_output=True,timeout=90)
+                    if not layout.returncode:
+                        body=layout.stdout.decode("utf8","replace")
+                source="native_text"
+                if len(re.sub(r"\s","",body))<40:
+                    body,source=ocr(page)
+            except Exception as exc:
+                if not isinstance(exc,(RuntimeError,ValueError,subprocess.TimeoutExpired)) and not type(exc).__name__.startswith('FzError'):
+                    raise
+                body,source=fallback_ocr(path,pg)
             st,facts=collect_page(body)
             ids={str(int(v)) for v in re.findall(r"\bLicen[cs]e\s*(?:No\.?|#)\s*[:#]?\s*(\d{3,6})\b",body,re.I)}
             identity="matched_page_well" if ids=={str(int(wa))} else "page_well_conflict" if ids else "folder_only"
@@ -137,8 +154,18 @@ def main():
         well_key="well/"+wa
         existing=store.get(well_key) if not args.probe else None
         if existing and existing["state"]=="complete" and existing["folder"]==folder:
-            with db:db.execute("insert or replace into wells values(?,?)",(folder,"complete"))
-            continue
+            confirmed=[]
+            for ref,state in existing["reports"]:
+                saved=store.get(ref)
+                if not saved or saved["state"]!=state:break
+                confirmed.append(saved)
+            if len(confirmed)==len(existing["reports"]):
+                with db:
+                    db.execute("insert or replace into wells values(?,?)",(folder,"complete"))
+                    for saved in confirmed:
+                        db.execute("insert or replace into reports values(?,?,?,?,?,?)",(saved["path"],wa,saved["modified"],saved["source_sha256"],saved["page_count"],saved["state"]))
+                summaries.extend(confirmed)
+                continue
         versions=defaultdict(list)
         for f in client.list_folder(folder):
             if not f.get("IsFolder") and f["Name"].lower().endswith(".pdf") and REPORT.search(f["Name"]):
