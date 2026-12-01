@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 concurrency:
   group: bcer-private-full-report-read
-  cancel-in-progress: false
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
