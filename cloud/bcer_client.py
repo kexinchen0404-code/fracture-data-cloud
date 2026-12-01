@@ -28,6 +28,7 @@ class BCERClient:
 
     def post(self, method, payload, allow_error=False):
         retry_read=method in ('GetFileTree','GetFileSubTree','GetDownloadingFileInfo','IsLoggedIn')
+        refreshed=False
         for attempt in range(3 if retry_read else 2):
             time.sleep(max(0, self.delay-(time.monotonic()-self.last_request)))
             headers = {'Content-Type':'application/json; charset=UTF-8',
@@ -64,6 +65,13 @@ class BCERClient:
                 return result
             reason = ('login_required' if 'logged in' in message.lower() else
                       'csrf_validation_failed' if 'CSRF' in message else 'source_rejected_request')
+            if (reason=='login_required' and retry_read and attempt<2 and not refreshed
+                    and not getattr(self,'_refreshing_session',False)):
+                self._refreshing_session=True
+                try:self.login()
+                finally:self._refreshing_session=False
+                refreshed=True
+                continue
             raise SourceError(f'{method}: {reason}')
         raise SourceError(f'{method}: source_rejected_request')
 
@@ -102,6 +110,16 @@ class BCERClient:
         return dt.datetime.fromtimestamp(int(match[1])/1000,dt.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z')
 
     def download(self, record, target):
+        for attempt in range(3):
+            try:return self._download_once(record,target)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429,500,502,503,504) or attempt==2:
+                    raise SourceError(f'download: HTTP {exc.code}') from None
+            except (urllib.error.URLError,TimeoutError,ConnectionError) as exc:
+                if attempt==2:raise SourceError('download: '+type(exc).__name__) from None
+            time.sleep(2**attempt)
+
+    def _download_once(self, record, target):
         expected = int(record['Size'])
         if expected>shutil.disk_usage(Path(target).parent).free-64*1024*1024:
             raise SourceError('file_exceeds_cloud_temporary_file_budget')
@@ -148,3 +166,4 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--check-access',action='store_true');parser.add_argument('--output',default='results')
     args=parser.parse_args()
     raise SystemExit(0 if check_access(args.output) else 2)
+
