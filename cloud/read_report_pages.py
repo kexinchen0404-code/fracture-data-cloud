@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from bcer_bulk import REPORT, parameter_candidates, revision, stage_label, vector_features
-from bcer_client import BCERClient
+from bcer_client import BCERClient, SourceError
 import private_report_store as store
 
 STAGE = re.compile(r"\b(?:frac(?:ture)?\s+stage|stage\s*#|interval\s*#)\s*[:#-]?\s*(\d+(?:\.\d+)?)\b",re.I)
@@ -218,6 +218,9 @@ def main():
                         db.execute("insert or replace into reports values(?,?,?,?,?,?)",(path,wa,mtime,digest,n,state))
                 except Exception as exc:
                     finished=False
+                    # Keep retry diagnostics private; never log URLs, cookies or credentials.
+                    reason=str(exc) if isinstance(exc,SourceError) else str(exc) if str(exc) in ('unreadable_page_tree','ocr_failed','fallback_page_render_failed','fallback_page_ocr_failed') else type(exc).__name__
+                    store.write([('error/'+ref.split('/')[-1],dict(wa=wa,path=path,modified=mtime,expected_bytes=f.get('Size'),error_class=type(exc).__name__,reason=reason,checked_at=datetime.now(timezone.utc).isoformat()))])
                     with db:
                         for table in ("evidence","points","pages"):
                             db.execute("delete from "+table+" where path=?",(path,))
@@ -247,4 +250,3 @@ def main():
 
 
 if __name__=="__main__":main()
-
