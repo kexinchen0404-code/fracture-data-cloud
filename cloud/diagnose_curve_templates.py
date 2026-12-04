@@ -34,6 +34,7 @@ def run(index):
                           body_head=(page.extract_text() or '')[:4000],
                           words=[[w['text'],round(w['x0'],3),round(w['top'],3),round(w['x1'],3),round(w['bottom'],3),w.get('non_stroking_color')] for w in words[:400]],
                           curve_colors=dict(Counter(str(c.get('stroking_color')) for c in page.curves)),
+                          embedded_images=[dict(x0=im['x0'],top=im['top'],x1=im['x1'],bottom=im['bottom'],source_pixels=im.get('srcsize'),bits=im.get('bits')) for im in page.images],
                           long_axis_lines=[[round(l['x0'],3),round(l['top'],3),round(l['x1'],3),round(l['bottom'],3),l.get('stroking_color')] for l in page.lines if l['height']>150 and l['width']<.02][:12])
                 try:diag['calibration']=calibrate(page)
                 except (ValueError,KeyError,IndexError,TypeError,ZeroDivisionError) as exc:diag['calibration_error']=type(exc).__name__+': '+str(exc)[:120]
