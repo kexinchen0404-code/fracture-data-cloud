@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from collections import defaultdict
@@ -56,15 +57,44 @@ def ocr(page):
     return proc.stdout.decode("utf8","replace"),"ocr"
 
 
-def fallback_ocr(path, page_number):
+PDFIUM_RENDER = """
+import sys
+import pypdfium2 as pdfium
+with pdfium.PdfDocument(sys.argv[1]) as doc:
+    if len(doc) != int(sys.argv[3]):
+        raise ValueError('page_count_disagreement')
+    page = doc[int(sys.argv[2])-1]
+    try:
+        width, height = page.get_size()
+        if width <= 0 or height <= 0 or width*height*(180/72)**2 > 60000000:
+            raise ValueError('page_render_size_limit')
+        bitmap = page.render(scale=180/72, grayscale=True)
+        try:
+            bitmap.to_pil().save(sys.argv[4])
+        finally:
+            bitmap.close()
+    finally:
+        page.close()
+"""
+
+
+def fallback_ocr(path, page_number, expected_pages):
     # A malformed MuPDF graphic or a slow 250-dpi page need not lose the report.
     with tempfile.TemporaryDirectory() as folder:
         target=Path(folder)/"page"
-        render=subprocess.run(["pdftoppm","-f",str(page_number),"-l",str(page_number),"-r","180","-gray","-singlefile","-png",str(path),str(target)],capture_output=True,timeout=120)
-        if render.returncode:raise ValueError("fallback_page_render_failed")
+        renderer='poppler'
+        try:
+            render=subprocess.run(["pdftoppm","-f",str(page_number),"-l",str(page_number),"-r","180","-gray","-singlefile","-png",str(path),str(target)],capture_output=True,timeout=120)
+        except subprocess.TimeoutExpired:
+            render=None
+        if render is None or render.returncode:
+            # An isolated alternate renderer cannot hang the complete report job.
+            renderer='pdfium'
+            render=subprocess.run([sys.executable,'-c',PDFIUM_RENDER,str(path),str(page_number),str(expected_pages),str(target.with_suffix('.png'))],capture_output=True,timeout=120)
+            if render.returncode:raise ValueError("fallback_page_render_failed")
         proc=subprocess.run(["tesseract",str(target.with_suffix('.png')),"stdout","-l","eng","--psm","3"],capture_output=True,timeout=120)
         if proc.returncode:raise ValueError("fallback_page_ocr_failed")
-        return proc.stdout.decode("utf8","replace"),"ocr"
+        return proc.stdout.decode("utf8","replace"),"ocr",renderer
 
 
 def read_pdf(db,wa,record,client,path):
@@ -90,7 +120,8 @@ def read_pdf(db,wa,record,client,path):
             except Exception as exc:
                 if not isinstance(exc,(RuntimeError,ValueError,subprocess.TimeoutExpired)) and not type(exc).__name__.startswith('FzError'):
                     raise
-                body,source=fallback_ocr(path,pg)
+                body,source,renderer=fallback_ocr(path,pg,len(pdf))
+                store.write([('page-recovery/'+receipt['sha256']+'/'+str(pg),dict(wa=wa,page=pg,source_sha256=receipt['sha256'],renderer=renderer,chars=len(body.strip()),state='page_read_report_completion_separate'))])
             st,facts=collect_page(body)
             ids={str(int(v)) for v in re.findall(r"\bLicen[cs]e\s*(?:No\.?|#)\s*[:#]?\s*(\d{3,6})\b",body,re.I)}
             identity="matched_page_well" if ids=={str(int(wa))} else "page_well_conflict" if ids else "folder_only"
