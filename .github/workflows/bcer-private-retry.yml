@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 concurrency:
   group: bcer-private-incomplete-retry
-  cancel-in-progress: false
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
