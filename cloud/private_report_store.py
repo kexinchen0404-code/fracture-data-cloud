@@ -99,10 +99,13 @@ def save_report(db,record,client,wa,receipt,pages,state):
             if len(pending)==8:write(pending);pending=[]
         if pending:write(pending)
         manifest["parts"][table]=parts;manifest["counts"][table]=count
-    if state=="processed" and pages!=manifest["counts"]["pages"]:raise ValueError("Page count mismatch")
+    if state in ('processed','processed_with_page_gaps','unreadable_all_pages') and pages!=manifest['counts']['pages']:raise ValueError('Page count mismatch')
+    manifest['failed_page_count']=db.execute("select count(*) from pages where path=? and source='read_failed'",(record['full_path'],)).fetchone()[0]
+    if state=='processed' and manifest['failed_page_count']:raise ValueError('Unreadable pages cannot be labelled fully processed')
+    if state=='processed_with_page_gaps' and not 0<manifest['failed_page_count']<pages:raise ValueError('Partial-page state mismatch')
+    if state=='unreadable_all_pages' and manifest['failed_page_count']!=pages:raise ValueError('Unreadable-page state mismatch')
     write([(key,manifest)])
     return manifest
 
 
 if __name__=="__main__":store_queue()
-
