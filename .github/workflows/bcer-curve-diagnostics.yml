@@ -29,3 +29,5 @@ jobs:
           BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
           INDEX: ${{ matrix.index }}
         run: python -u cloud/diagnose_curve_templates.py --index "$INDEX"
+
+# Record source image dimensions for raster chart calibration.
