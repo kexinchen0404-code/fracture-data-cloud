@@ -34,6 +34,7 @@ def extract(page):
         span=abs(axis['slope']*(cal['bounds'][3]-cal['bounds'][1]))
         if axis['max_residual']>0.001*max(span,1e-12):raise ValueError('vertical_calibration_failed')
     paths=read_curves(page,cal)
+    if not paths:raise ValueError('no_matching_curve_paths')
     return next(iter(stages)),cal,paths
 
 
@@ -82,6 +83,12 @@ def run(index):
                 saved=store.get(key)
                 if saved and saved.get('state')=='complete':done.append(pg);page.close();continue
                 try:
+                    limit=plan.get('max_database_bytes')
+                    if limit:
+                        size=store.pipeline([('PRAGMA page_count',()),('PRAGMA page_size',())])
+                        if int(size[0][0][0]['value'])*int(size[1][0][0]['value'])>=limit:
+                            errors.extend(dict(page=n,reason='private_storage_budget_reached') for n in entry['pages'] if n>=pg)
+                            break
                     stage,cal,paths=extract(page)
                     vertices=save_parts(key+'/vertices',records(paths))
                     points=save_parts(key+'/features',features(paths,cal))
@@ -102,4 +109,3 @@ def run(index):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--index',type=int,required=True);args=p.parse_args();run(args.index)
-
