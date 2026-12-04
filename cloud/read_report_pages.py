@@ -102,6 +102,7 @@ def read_pdf(db,wa,record,client,path):
     receipt=client.download(record,path)
     if receipt["sha256"] in BLOCKED:
         return receipt["sha256"],0,"known_damaged_source"
+    failed_pages=0
     with pymupdf.open(path) as pdf:
         if not len(pdf) or pdf.needs_pass:
             raise ValueError("unreadable_page_tree")
@@ -120,7 +121,13 @@ def read_pdf(db,wa,record,client,path):
             except Exception as exc:
                 if not isinstance(exc,(RuntimeError,ValueError,subprocess.TimeoutExpired)) and not type(exc).__name__.startswith('FzError'):
                     raise
-                body,source,renderer=fallback_ocr(path,pg,len(pdf))
+                try:
+                    body,source,renderer=fallback_ocr(path,pg,len(pdf))
+                except (RuntimeError,ValueError,subprocess.TimeoutExpired) as page_error:
+                    failed_pages+=1
+                    # An unreadable page is explicit missing evidence, never zero data.
+                    db.execute("insert into pages values(?,?,?,?,?)",(record['full_path'],pg,'read_failed',0,'page_read_failed:'+type(page_error).__name__))
+                    continue
                 store.write([('page-recovery/'+receipt['sha256']+'/'+str(pg),dict(wa=wa,page=pg,source_sha256=receipt['sha256'],renderer=renderer,chars=len(body.strip()),state='page_read_report_completion_separate'))])
             st,facts=collect_page(body)
             ids={str(int(v)) for v in re.findall(r"\bLicen[cs]e\s*(?:No\.?|#)\s*[:#]?\s*(\d{3,6})\b",body,re.I)}
@@ -139,7 +146,8 @@ def read_pdf(db,wa,record,client,path):
                         chart="vector_features_extracted"
                         db.executemany("insert into points values(?,?,?,?)",[(url,pg,st,json.dumps(p)) for p in pts])
             db.execute("insert into pages values(?,?,?,?,?)",(url,pg,source,len(body.strip()),chart))
-    return receipt["sha256"],pg,"processed"
+    state='processed' if not failed_pages else 'unreadable_all_pages' if failed_pages==pg else 'processed_with_page_gaps'
+    return receipt["sha256"],pg,state
 
 
 # These exact source bytes have already been unsuccessfully recovered by
@@ -224,11 +232,11 @@ def main():
                 ref=store.version(f,client)
                 if sum(k==latest for k,_ in items)==1:
                     saved=store.get(ref)
-                    if saved and saved["state"] in ("processed","known_damaged_source"):
+                    if saved and saved["state"] in ("processed","processed_with_page_gaps","known_damaged_source"):
                         with db:db.execute("insert or replace into reports values(?,?,?,?,?,?)",(path,wa,mtime,saved["source_sha256"],saved["page_count"],saved["state"]))
                         file_refs.append([ref,saved["state"]]);summaries.append(saved);continue
                 prior=db.execute("select mtime,state from reports where path=?",(path,)).fetchone()
-                if prior and prior[0]==mtime and prior[1] in ("processed","known_damaged_source","revision_tie"):
+                if prior and prior[0]==mtime and prior[1] in ("processed","processed_with_page_gaps","known_damaged_source","revision_tie"):
                     # A local receipt alone does not establish a successful remote write.
                     saved=store.get(ref)
                     if saved and saved["state"]==prior[1]:
@@ -260,6 +268,7 @@ def main():
                 else:
                     summaries.append(store.save_report(db,f,client,wa,digest,n,state))
                     file_refs.append([ref,state])
+                    if state=='unreadable_all_pages':finished=False
                 total+=1
                 if total%20==0:print("Reports attempted",total,flush=True)
         with db:db.execute("insert or replace into wells values(?,?)",(folder,"complete" if finished else "incomplete"))
@@ -269,9 +278,12 @@ def main():
             if real["source_sha256"]!=row["sha256"] or not real["counts"]["evidence"]:raise ValueError("Source identity or measurement verification failed")
             store.write([("verified-first-report",real)])
         else:
-            store.write([(well_key,dict(wa=wa,folder=folder,state="complete" if finished else "incomplete",reports=file_refs,checked_at=datetime.now(timezone.utc).isoformat()))])
+            store.write([(well_key,dict(wa=wa,folder=folder,state="complete" if finished else "incomplete",reports=file_refs,source_gap_reports=[ref for ref,state in file_refs if state in ('processed_with_page_gaps','unreadable_all_pages','known_damaged_source')],checked_at=datetime.now(timezone.utc).isoformat()))])
     complete=db.execute("select count(*) from wells where state='complete'").fetchone()[0]
     summary=dict(group=args.group,queued_wells=len(work),checked_wells=complete,report_states=dict(db.execute("select state,count(*) from reports group by state")),page_states_this_job=dict(db.execute("select source,count(*) from pages group by source")),evidence_this_job=db.execute("select count(*) from evidence").fetchone()[0],reports_confirmed_this_pass=len(summaries),evidence_confirmed_this_pass=sum(r["counts"]["evidence"] for r in summaries),scope="page extraction receipts; parameter identity and chart calibration may still require review")
+    summary['source_gap_reports']=sum(r['state'] in ('processed_with_page_gaps','unreadable_all_pages','known_damaged_source') for r in summaries)
+    summary['unreadable_pages']=sum(r.get('failed_page_count',0) for r in summaries)
+    summary['wells_with_source_gaps']=len({r['wa'] for r in summaries if r['state'] in ('processed_with_page_gaps','unreadable_all_pages','known_damaged_source')})
     db.close()
     Path("group-summary.json").write_text(json.dumps(summary))
     print("GROUP_SUMMARY",json.dumps(summary),flush=True)
