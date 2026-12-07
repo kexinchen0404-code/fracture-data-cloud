@@ -1,0 +1,57 @@
+name: Inventory all visible BCER reports privately
+on:
+  push:
+    branches: ['codex/bcer-all-wells']
+    paths: ['.github/workflows/bcer-site-inventory.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-all-visible-file-inventory
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enumerate account-visible roots and save private inventory plan
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+        run: python -u cloud/site_report_inventory.py --phase plan
+  inventory:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recursively inventory metadata with private checkpoints
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          SHARD: ${{ matrix.shard }}
+        run: python -u cloud/site_report_inventory.py --phase crawl --shard "$SHARD" --seconds 16500
+  compare:
+    needs: [plan, inventory]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare every listed PDF with private extraction receipts
+        run: python -u cloud/site_report_inventory.py --phase summary
+
