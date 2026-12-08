@@ -97,12 +97,13 @@ def fallback_ocr(path, page_number, expected_pages):
         return proc.stdout.decode("utf8","replace"),"ocr",renderer
 
 
-def read_pdf(db,wa,record,client,path):
+def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False):
     import pymupdf
     receipt=client.download(record,path)
     if receipt["sha256"] in BLOCKED:
         return receipt["sha256"],0,"known_damaged_source"
     failed_pages=0
+    pending_ocr=0
     with pymupdf.open(path) as pdf:
         if not len(pdf) or pdf.needs_pass:
             raise ValueError("unreadable_page_tree")
@@ -117,18 +118,29 @@ def read_pdf(db,wa,record,client,path):
                         body=layout.stdout.decode("utf8","replace")
                 source="native_text"
                 if len(re.sub(r"\s","",body))<40:
-                    body,source=ocr(page)
+                    if native_only:
+                        body,source='', 'ocr_pending'
+                        pending_ocr+=1
+                    else:
+                        body,source=ocr(page)
             except Exception as exc:
                 if not isinstance(exc,(RuntimeError,ValueError,subprocess.TimeoutExpired)) and not type(exc).__name__.startswith('FzError'):
                     raise
+                if native_only:
+                    failed_pages+=1
+                    db.execute("insert into pages values(?,?,?,?,?)",(record['full_path'],pg,'read_failed',0,'native_read_failed:'+type(exc).__name__))
+                    if page_sink:page_sink(pg,'read_failed','')
+                    continue
                 try:
                     body,source,renderer=fallback_ocr(path,pg,len(pdf))
                 except (RuntimeError,ValueError,subprocess.TimeoutExpired) as page_error:
                     failed_pages+=1
                     # An unreadable page is explicit missing evidence, never zero data.
                     db.execute("insert into pages values(?,?,?,?,?)",(record['full_path'],pg,'read_failed',0,'page_read_failed:'+type(page_error).__name__))
+                    if page_sink:page_sink(pg,'read_failed','')
                     continue
                 store.write([('page-recovery/'+receipt['sha256']+'/'+str(pg),dict(wa=wa,page=pg,source_sha256=receipt['sha256'],renderer=renderer,chars=len(body.strip()),state='page_read_report_completion_separate'))])
+            if page_sink:page_sink(pg,source,body)
             st,facts=collect_page(body)
             ids={str(int(v)) for v in re.findall(r"\bLicen[cs]e\s*(?:No\.?|#)\s*[:#]?\s*(\d{3,6})\b",body,re.I)}
             identity="matched_page_well" if ids=={str(int(wa))} else "page_well_conflict" if ids else "folder_only"
@@ -137,7 +149,7 @@ def read_pdf(db,wa,record,client,path):
             chart=None
             if CHART.search(body):
                 chart="chart_requires_calibration"
-                if source=="native_text" and st and identity=="matched_page_well":
+                if not native_only and source=="native_text" and st and identity=="matched_page_well":
                     try:
                         pts=vector_features(path,pg,body)
                     except (ValueError,KeyError,IndexError,TypeError):
@@ -147,6 +159,7 @@ def read_pdf(db,wa,record,client,path):
                         db.executemany("insert into points values(?,?,?,?)",[(url,pg,st,json.dumps(p)) for p in pts])
             db.execute("insert into pages values(?,?,?,?,?)",(url,pg,source,len(body.strip()),chart))
     state='processed' if not failed_pages else 'unreadable_all_pages' if failed_pages==pg else 'processed_with_page_gaps'
+    if pending_ocr:state='native_text_screened_with_ocr_pending'
     return receipt["sha256"],pg,state
 
 
@@ -293,3 +306,4 @@ def main():
 
 
 if __name__=="__main__":main()
+
