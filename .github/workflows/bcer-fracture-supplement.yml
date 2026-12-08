@@ -1,0 +1,82 @@
+name: Extract missing fracture sources and priority native text privately
+on:
+  push:
+    branches: ['codex/bcer-all-wells']
+    paths: ['.github/workflows/bcer-fracture-supplement.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-fracture-source-supplement
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -u cloud/fracture_source_supplement.py --phase plan
+  extract:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install source readers
+        run: |
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+          command -v tesseract && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils)
+      - name: Extract omitted core reports then retain priority native PDF text
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          GROUP: ${{ matrix.group }}
+          OMP_THREAD_LIMIT: 1
+        run: python -u cloud/fracture_source_supplement.py --phase run --group "$GROUP" --seconds 16500
+  resume:
+    needs: [plan, extract]
+    if: ${{ always() && needs.plan.result == 'success' && needs.extract.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 335
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install source readers
+        run: |
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+          command -v tesseract && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils)
+      - name: Resume unfinished reports from private receipts
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          GROUP: ${{ matrix.group }}
+          OMP_THREAD_LIMIT: 1
+        run: python -u cloud/fracture_source_supplement.py --phase run --group "$GROUP" --seconds 16500
+  summarize:
+    needs: [plan, extract, resume]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -u cloud/fracture_source_supplement.py --phase summary
+
