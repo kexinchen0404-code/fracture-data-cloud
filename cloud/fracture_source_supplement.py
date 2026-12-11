@@ -354,11 +354,12 @@ def run(group,seconds):
 def summarize():
     store.PREFIX=PREFIX
     plan=store.get('plan');progress=[store.get('progress/'+str(i)) for i in range(GROUPS)]
-    counts=Counter();tags=Counter();page_sources=Counter();reports=0;evidence=0
+    counts=Counter();tags=Counter();page_sources=Counter();parsers=Counter();reports=0;evidence=0;scoped=0
     for key,m in manifests(PREFIX):
         if not m.get('text_archive_verified'):continue
         reports+=1;counts[m['state']]+=1;tags.update(m['source_text']['candidate_page_tags']);page_sources.update(m['source_text']['page_sources'])
         evidence+=m['counts']['evidence']
+        parsers[m.get('parser_version','initial')]+=1;scoped+=m.get('scoped_numeric_candidates',0)
     value=dict(created_at=now(),state='queue_finished' if all(p and p['state']=='queue_finished' for p in progress) else 'partial',
                queued_reports=sum(g['reports'] for g in plan['groups'].values()),saved_reports=reports,report_states=dict(counts),
                page_sources=dict(page_sources),candidate_page_tags=dict(tags),candidate_evidence=evidence,progress=progress,
@@ -366,6 +367,10 @@ def summarize():
                scope='Source-grounded cluster-count cohort: full native text and selected OCR only; unselected scanned pages remain pending.' if PREFIX==FOCUS_PREFIX else 'Selected stage-cohort or fracture/perforation/FDI-tagged reports with OCR gaps.' if PREFIX==OCR_PREFIX else 'Missing core reports and priority pressure/flowback/name-hinted PDFs only. Other editable-PDF search remains separate.',
                complete_stage_cluster_extraction=False,workbook_merged=False,
                note='Stored source text prepares missing-field recovery. OCR-pending pages, source gaps and candidate identities remain explicit.')
+    if PREFIX==FOCUS_PREFIX:
+        from stage_cluster_templates import VERSION
+        value.update(parser_version=VERSION if reports and parsers[VERSION]==reports else None,
+                     parser_report_counts=dict(parsers),scoped_numeric_candidates=scoped)
     store.write([('summary',value)]);print(json.dumps(value),flush=True)
 
 
