@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 
 from bcer_bulk import REPORT, parameter_candidates, revision, stage_label, vector_features
 from bcer_client import BCERClient, SourceError
+from perforation_clusters import BLOCK as NUMBERED_PERFORATION_BLOCK
 import private_report_store as store
 
 STAGE = re.compile(r"\b(?:frac(?:ture)?\s+stage|stage\s*#|interval\s*#)\s*[:#-]?\s*(\d+(?:\.\d+)?)\b",re.I)
@@ -42,6 +43,15 @@ def collect_page(body):
                 top,btm=(float(v.replace(",","")) for v in m.group(4,5))
                 evidence=dict(date=m[1],cluster=int(m[3]),top_mKB=top,bottom_mKB=btm,gun_fields=m[6])
                 records.append((m[2],"perforated_cluster_row",None,"mKB",json.dumps(evidence,ensure_ascii=False)))
+    # Reuse the existing key/value adapter for explicitly executed numbered clusters.
+    seen={(stage,json.loads(raw)['date'],json.loads(raw)['cluster'],json.loads(raw)['top_mKB'],json.loads(raw)['bottom_mKB'])
+          for stage,field,value,unit,raw in records if field=='perforated_cluster_row'}
+    for date,stage,cluster,top,bottom in NUMBERED_PERFORATION_BLOCK.findall(body):
+        a,b=(float(v.replace(',','')) for v in (top,bottom));cid=int(cluster)
+        key=(stage,date,cid,a,b)
+        if 0<a<b and int(stage)>0 and cid>0 and key not in seen:
+            records.append((stage,'perforated_cluster_row',None,'mKB',json.dumps(dict(date=date,cluster=cid,top_mKB=a,bottom_mKB=b,gun_fields=None),ensure_ascii=False)))
+            seen.add(key)
     return st,records
 
 
@@ -97,7 +107,7 @@ def fallback_ocr(path, page_number, expected_pages):
         return proc.stdout.decode("utf8","replace"),"ocr",renderer
 
 
-def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False):
+def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False,selected_ocr_pages=None,extract_vectors=True):
     import pymupdf
     receipt=client.download(record,path)
     if receipt["sha256"] in BLOCKED:
@@ -118,7 +128,7 @@ def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False):
                         body=layout.stdout.decode("utf8","replace")
                 source="native_text"
                 if len(re.sub(r"\s","",body))<40:
-                    if native_only:
+                    if native_only or (selected_ocr_pages is not None and pg not in selected_ocr_pages):
                         body,source='', 'ocr_pending'
                         pending_ocr+=1
                     else:
@@ -149,7 +159,7 @@ def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False):
             chart=None
             if CHART.search(body):
                 chart="chart_requires_calibration"
-                if not native_only and source=="native_text" and st and identity=="matched_page_well":
+                if extract_vectors and not native_only and source=="native_text" and st and identity=="matched_page_well":
                     try:
                         pts=vector_features(path,pg,body)
                     except (ValueError,KeyError,IndexError,TypeError):
