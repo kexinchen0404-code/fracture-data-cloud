@@ -10,6 +10,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import traceback
 import zlib
 
 import site_report_inventory as inventory
@@ -19,6 +20,8 @@ import private_report_store as store
 
 PREFIX='fracture-supplement/20261208/'
 GROUPS=4
+SOURCE_PREFIX=PREFIX
+OCR_PREFIX='fracture-ocr/20261211/'
 EXTRA_NAMES=re.compile(r'_(?:PST|FTLR)(?:_|\.)|pressure|flowback|fractur|perforat|stimulat|completion',re.I)
 TAGS={
     'stage_cluster':r'perforat|\bcluster\b|frac(?:ture)?\s+stage|interval\s*(?:number|#)',
@@ -47,6 +50,81 @@ def at(prefix, method, *args):
 def well_id(path):
     m=re.search(r'/WellData/\d+-\d+/\d+-\d+/(\d+)(?:/|$)',path)
     return str(int(m[1])) if m else None
+
+
+def manifests(prefix):
+    cursor='';key_prefix=prefix+'report/'
+    while True:
+        rows=inventory.query('SELECT result_key,result_json FROM project_results WHERE project_id=? AND result_key LIKE ? AND length(result_key)=CAST(? AS INTEGER) AND result_key>? ORDER BY result_key LIMIT 200',
+                             [store.PROJECT,key_prefix+'%',str(len(key_prefix)+64),cursor])
+        if not rows:return
+        for key,body in rows:yield key,json.loads(body)
+        cursor=rows[-1][0]
+
+
+def hash_index(ref,hashes):
+    if len(hashes)<=256:return dict(part_hashes=hashes)
+    batches=[hashes[i:i+256] for i in range(0,len(hashes),256)]
+    store.write([(ref+'/source-hashes/'+str(i),part) for i,part in enumerate(batches)])
+    return dict(part_hashes_parts=len(batches),part_hashes_prefix=ref+'/source-hashes/')
+
+
+def recover_archive(ref,manifest,item):
+    # The old writer saved every text block before its oversized final index.
+    # Recover only if all pages/segments reconcile; otherwise read the source again.
+    rows_by_page={};hashes={};tag_counts=Counter();coverage=Counter()
+    for key,v in inventory.catalog_records(PREFIX+ref+'/source-text/'):
+        part=int(key.rsplit('/',1)[-1]);raw=zlib.decompress(base64.b64decode(v['data']))
+        assert hashlib.sha256(raw).hexdigest()==v['sha256']
+        hashes[part]=v['sha256']
+        for page,source,segment,body,tags in json.loads(raw):
+            if page not in rows_by_page:rows_by_page[page]=[source,{},tags]
+            saved_source,segments,saved_tags=rows_by_page[page]
+            assert source==saved_source and tags==saved_tags and segment not in segments
+            segments[segment]=body
+    if not hashes or set(hashes)!=set(range(len(hashes))):return None
+    if set(rows_by_page)!=set(range(1,manifest['page_count']+1)):return None
+    page_receipts={}
+    for part in range(1,manifest['parts']['pages']+1):
+        for page,source,chars,chart in store.get(ref+'/pages/'+str(part)):
+            assert page not in page_receipts
+            page_receipts[page]=(source,chars)
+    if set(page_receipts)!=set(rows_by_page):return None
+    for page,(source,segments,tags) in rows_by_page.items():
+        if set(segments)!=set(range(len(segments))):return None
+        body=''.join(segments[i] for i in range(len(segments)))
+        if page_receipts[page]!=(source,len(body.strip())):return None
+        coverage[source]+=1;tag_counts.update(tags)
+    text_info=dict(parts=len(hashes),page_sources=dict(coverage),candidate_page_tags=dict(tag_counts),
+                   **hash_index(ref,[hashes[i] for i in range(len(hashes))]))
+    manifest.update(source_text=text_info,text_archive_verified=True,lane=item['lane'],inventory_source=item,
+                    verified_at=now(),archive_recovered=True,parameter_review='candidate_requires_well_event_stage_cluster_validation')
+    store.write([(ref,manifest)])
+    assert store.get(ref)==manifest
+    return manifest
+
+
+def make_ocr_plan():
+    store.PREFIX=PREFIX
+    if store.get('plan'):
+        print('Existing priority OCR plan retained',flush=True);return
+    original=at(SOURCE_PREFIX,store.get,'plan');queues={i:[] for i in range(GROUPS)};pages=0
+    for key,m in manifests(SOURCE_PREFIX):
+        if not m.get('text_archive_verified'):continue
+        pending=m['source_text']['page_sources'].get('ocr_pending',0)
+        tags=m['source_text']['candidate_page_tags'];item=m['inventory_source']
+        if not pending or not (item['priority']==0 or any(tags.get(t,0) for t in ('stage_cluster','fracture_pressure','fdi_candidate'))):continue
+        item=dict(item,lane='ocr_priority',expected_source_sha256=m['source_sha256'],source_manifest=key,pending_pages=pending)
+        queues[int(item['wa'])%GROUPS].append(item);pages+=pending
+    groups={}
+    for group,items in queues.items():
+        items.sort(key=lambda x:(x['priority'],x['pending_pages'],int(x['wa']),x['path']))
+        parts=list(store.chunks(items));store.write([('queue/'+str(group)+'/'+str(i),p) for i,p in enumerate(parts)])
+        groups[str(group)]=dict(parts=len(parts),reports=len(items))
+    plan=dict(created_at=now(),groups=groups,held_sha256=original['held_sha256'],pending_ocr_pages=pages,
+              task_requirements_key='project/task-mainline',method='OCR pages missing native text in current stage cohort or source-tagged fracture/perforation/FDI reports.',
+              source_prefix=SOURCE_PREFIX,numerical_imputation=False)
+    store.write([('plan',plan)]);print(json.dumps(dict(groups=groups,pending_ocr_pages=pages)),flush=True)
 
 
 def make_plan():
@@ -136,7 +214,7 @@ def save_text(db,ref):
             if size+width>32000:flush()
             pending.append(row);size+=width
     flush()
-    return dict(parts=part,part_hashes=parts,page_sources=dict(coverage),candidate_page_tags=dict(tag_counts),
+    return dict(parts=part,**hash_index(ref,parts),page_sources=dict(coverage),candidate_page_tags=dict(tag_counts),
                 note='Full text segments; candidate tags do not establish scientific identity or interaction.')
 
 
@@ -150,16 +228,26 @@ def run(group,seconds):
     assert len(work)==g['reports']
     client=BCERClient(delay=1.0);client.login();reader.BLOCKED.update(plan['held_sha256'])
     counts=Counter();deadline=time.monotonic()+seconds;folders={};finished=0
+    cached={key[len(PREFIX):]:m for key,m in manifests(PREFIX)}
     for i,item in enumerate(work):
         if time.monotonic()>=deadline:break
         if i%10==0:inventory.check_space()
         source_key=inventory.READ_PREFIX+'report/'+hashlib.sha256(store.encode([item['path'],item['modified'],item['bytes']]).encode()).hexdigest()
         ref=source_key[len(inventory.READ_PREFIX):]
-        saved=store.get(ref)
+        saved=cached.get(ref)
         if saved and saved.get('text_archive_verified'):
             counts[saved['state']]+=1;finished+=1;continue
         folder=str(PurePosixPath(item['path']).parent)
+        phase='recover_saved_archive'
         try:
+            if saved and saved.get('page_count') and PREFIX==SOURCE_PREFIX:
+                recovered=recover_archive(ref,saved,item)
+                if recovered:
+                    counts[recovered['state']]+=1;finished+=1
+                    print('Saved archive recovered',group,finished,'pages',recovered['page_count'],flush=True)
+                    store.write([('progress/'+str(group),dict(state='running',queued_reports=len(work),finished_reports=finished,counts=dict(counts),checked_at=now()))])
+                    continue
+            phase='source_metadata'
             if folder not in folders:folders[folder]={r['full_path']:r for r in client.list_folder(folder) if not r.get('IsFolder')}
             record=folders[folder].get(item['path'])
             if record is None or client.iso_date(record['LastModified'])!=item['modified'] or int(record['Size'])!=item['bytes']:
@@ -169,16 +257,21 @@ def run(group,seconds):
             db=database()
             try:
                 with tempfile.TemporaryDirectory() as scratch:
+                    phase='read_pdf'
                     sink=lambda page,source,body:db.execute('INSERT INTO source_text VALUES (?,?,?)',(page,source,body))
                     sha,n,state=reader.read_pdf(db,item['wa'],record,client,Path(scratch)/'report.pdf',
-                                               page_sink=sink,native_only=item['lane']!='core')
+                                               page_sink=sink,native_only=item['lane']=='native_priority')
+                if item.get('expected_source_sha256') and sha!=item['expected_source_sha256']:raise ValueError('source_hash_changed')
                 assert db.execute('SELECT COUNT(*) FROM pages').fetchone()[0]==n
                 assert db.execute('SELECT COUNT(*) FROM source_text').fetchone()[0]==n
+                phase='save_page_evidence'
                 manifest=store.save_report(db,record,client,item['wa'],sha,n,state)
+                phase='save_text'
                 text_info=save_text(db,ref)
                 assert sum(text_info['page_sources'].values())==n
                 manifest.update(source_text=text_info,text_archive_verified=True,lane=item['lane'],
                                 inventory_source=item,verified_at=now(),parameter_review='candidate_requires_well_event_stage_cluster_validation')
+                phase='save_manifest'
                 store.write([(ref,manifest)])
                 assert store.get(ref)==manifest
                 counts[state]+=1;finished+=1
@@ -186,7 +279,12 @@ def run(group,seconds):
             finally:db.close()
         except Exception as exc:
             counts['failed_attempt']+=1
-            store.write([('exception/'+ref.split('/')[-1],dict(item=item,status='failed_attempt',error_class=type(exc).__name__,checked_at=now()))])
+            # Only fixed diagnostics and code locations, never source text or secrets.
+            allowed={'Private record exceeds chunk limit','Private database statement rejected','unreadable_page_tree','source_hash_changed'}
+            code=str(exc) if str(exc) in allowed else 'details_redacted'
+            frames=[dict(file=Path(f.filename).name,line=f.lineno,function=f.name) for f in traceback.extract_tb(exc.__traceback__)[-4:]]
+            store.write([('exception/'+ref.split('/')[-1],dict(item=item,status='failed_attempt',error_class=type(exc).__name__,error_code=code,phase=phase,frames=frames,checked_at=now()))])
+            print('Report exception',group,type(exc).__name__,phase,code,flush=True)
         store.write([('progress/'+str(group),dict(state='running',queued_reports=len(work),finished_reports=finished,counts=dict(counts),checked_at=now()))])
     state='queue_finished' if finished==len(work) else 'remaining_reports'
     store.write([('progress/'+str(group),dict(state=state,queued_reports=len(work),finished_reports=finished,counts=dict(counts),checked_at=now()))])
@@ -198,16 +296,7 @@ def summarize():
     store.PREFIX=PREFIX
     plan=store.get('plan');progress=[store.get('progress/'+str(i)) for i in range(GROUPS)]
     counts=Counter();tags=Counter();page_sources=Counter();reports=0;evidence=0
-    def manifests():
-        cursor=''
-        prefix=PREFIX+'report/'
-        while True:
-            rows=inventory.query('SELECT result_key,result_json FROM project_results WHERE project_id=? AND result_key LIKE ? AND length(result_key)=CAST(? AS INTEGER) AND result_key>? ORDER BY result_key LIMIT 500',
-                                 [store.PROJECT,prefix+'%',str(len(prefix)+64),cursor])
-            if not rows:return
-            for key,body in rows:yield key,json.loads(body)
-            cursor=rows[-1][0]
-    for key,m in manifests():
+    for key,m in manifests(PREFIX):
         if not m.get('text_archive_verified'):continue
         reports+=1;counts[m['state']]+=1;tags.update(m['source_text']['candidate_page_tags']);page_sources.update(m['source_text']['page_sources'])
         evidence+=m['counts']['evidence']
@@ -223,8 +312,12 @@ def summarize():
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--phase',choices=['plan','run','summary'],required=True)
-    p.add_argument('--group',type=int,choices=range(GROUPS));p.add_argument('--seconds',type=int,default=16500);a=p.parse_args()
-    if a.phase=='plan':make_plan()
+    p.add_argument('--group',type=int,choices=range(GROUPS));p.add_argument('--seconds',type=int,default=16500)
+    p.add_argument('--ocr',action='store_true');a=p.parse_args()
+    if a.ocr:PREFIX=OCR_PREFIX
+    if a.phase=='plan':
+        if a.ocr:make_ocr_plan()
+        else:make_plan()
     elif a.phase=='run':
         if a.group is None:p.error('--group required')
         run(a.group,a.seconds)
