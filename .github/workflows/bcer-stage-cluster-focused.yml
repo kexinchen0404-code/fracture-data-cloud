@@ -63,8 +63,23 @@ jobs:
           GROUP: ${{ matrix.group }}
           OMP_THREAD_LIMIT: 1
         run: python -u cloud/fracture_source_supplement.py --focus --phase run --group "$GROUP" --seconds 9000
-  summarize:
+  reparse:
     needs: [plan, extract, retry]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: {group: [0,1,2,3,4,5,6,7]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - env:
+          GROUP: ${{ matrix.group }}
+        run: python -u cloud/reparse_stage_cluster_text.py "$GROUP"
+  summarize:
+    needs: [plan, extract, retry, reparse]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
