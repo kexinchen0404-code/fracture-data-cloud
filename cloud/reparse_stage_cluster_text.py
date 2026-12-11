@@ -40,5 +40,7 @@ def run(group):
     result=dict(state='reparse_finished',parser_version=VERSION,counts=dict(counts),elapsed_seconds=round(time.monotonic()-start,3),checked_at=source.now())
     store.write([('reparse/'+str(group),result)]);print(json.dumps(result),flush=True)
 
-if __name__=='__main__':run(int(sys.argv[1]))
+if __name__=='__main__':
+    if '--deep' in sys.argv:source.FOCUS_PREFIX=source.DEEP_PREFIX
+    run(int(sys.argv[1]))
 
