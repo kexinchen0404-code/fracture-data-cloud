@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 import traceback
@@ -125,6 +126,41 @@ def make_ocr_plan():
               task_requirements_key='project/task-mainline',method='OCR pages missing native text in current stage cohort or source-tagged fracture/perforation/FDI reports.',
               source_prefix=SOURCE_PREFIX,numerical_imputation=False)
     store.write([('plan',plan)]);print(json.dumps(dict(groups=groups,pending_ocr_pages=pages)),flush=True)
+
+
+def diagnose(group):
+    """Inspect unresolved source containers without claiming readable pages."""
+    store.PREFIX=PREFIX
+    completed={key for key,m in manifests(PREFIX) if m.get('text_archive_verified')}
+    work=[(key,e) for key,e in inventory.catalog_records(PREFIX+'exception/')
+          if key.replace('/exception/','/report/') not in completed and int(e['item']['wa'])%GROUPS==group]
+    if not work:return
+    client=BCERClient(delay=1.0);client.login()
+    for key,e in work:
+        item=e['item'];result=dict(item=item,checked_at=now(),state='source_diagnosis_only')
+        try:
+            folder=str(PurePosixPath(item['path']).parent)
+            record=next(r for r in client.list_folder(folder) if r.get('full_path')==item['path'])
+            if client.iso_date(record['LastModified'])!=item['modified'] or int(record['Size'])!=item['bytes']:raise ValueError('source_metadata_changed')
+            with tempfile.TemporaryDirectory() as scratch:
+                path=Path(scratch)/'report.pdf';receipt=client.download(record,path)
+                result.update(source_sha256=receipt['sha256'],bytes=item['bytes'])
+                with path.open('rb') as f:header=f.read(1024)
+                result['container']='pdf' if b'%PDF-' in header else 'ole_compound' if header.startswith(bytes.fromhex('d0cf11e0a1b11ae1')) else 'zip_container' if header.startswith(b'PK\x03\x04') else 'unknown_non_pdf'
+                info=subprocess.run(['pdfinfo',str(path)],capture_output=True,timeout=60)
+                count=re.search(rb'^Pages:\s*(\d+)\s*$',info.stdout,re.M)
+                result['poppler_pages']=int(count[1]) if count else None
+                result['poppler_returncode']=info.returncode
+                # An independent reader checks whether the PDF page tree is usable.
+                code='import pypdfium2 as p,sys,json; d=p.PdfDocument(sys.argv[1]); print(json.dumps({"pages":len(d)})); d.close()'
+                import sys
+                other=subprocess.run([sys.executable,'-c',code,str(path)],capture_output=True,timeout=60)
+                result['pdfium_returncode']=other.returncode
+                result['pdfium_pages']=json.loads(other.stdout)['pages'] if other.returncode==0 else None
+        except Exception as exc:
+            result.update(state='diagnosis_failed',error_class=type(exc).__name__)
+        store.write([('diagnosis/'+key.rsplit('/',1)[-1],result)])
+        print('Source diagnosis',group,item['wa'],result.get('container'),result.get('poppler_pages'),result.get('pdfium_pages'),flush=True)
 
 
 def make_plan():
@@ -304,22 +340,23 @@ def summarize():
                queued_reports=sum(g['reports'] for g in plan['groups'].values()),saved_reports=reports,report_states=dict(counts),
                page_sources=dict(page_sources),candidate_page_tags=dict(tags),candidate_evidence=evidence,progress=progress,
                task_requirements_key='project/task-mainline',numerical_imputation=False,
-               scope='Missing core reports and priority pressure/flowback/name-hinted PDFs only. Other editable-PDF search remains separate.',
+               scope='Selected stage-cohort or fracture/perforation/FDI-tagged reports with OCR gaps.' if PREFIX==OCR_PREFIX else 'Missing core reports and priority pressure/flowback/name-hinted PDFs only. Other editable-PDF search remains separate.',
                complete_stage_cluster_extraction=False,workbook_merged=False,
                note='Stored source text prepares missing-field recovery. OCR-pending pages, source gaps and candidate identities remain explicit.')
     store.write([('summary',value)]);print(json.dumps(value),flush=True)
 
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--phase',choices=['plan','run','summary'],required=True)
+    p=argparse.ArgumentParser();p.add_argument('--phase',choices=['plan','run','summary','diagnose'],required=True)
     p.add_argument('--group',type=int,choices=range(GROUPS));p.add_argument('--seconds',type=int,default=16500)
     p.add_argument('--ocr',action='store_true');a=p.parse_args()
     if a.ocr:PREFIX=OCR_PREFIX
     if a.phase=='plan':
         if a.ocr:make_ocr_plan()
         else:make_plan()
-    elif a.phase=='run':
+    elif a.phase in ('run','diagnose'):
         if a.group is None:p.error('--group required')
-        run(a.group,a.seconds)
+        if a.phase=='diagnose':diagnose(a.group)
+        else:run(a.group,a.seconds)
     else:summarize()
 
