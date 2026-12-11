@@ -112,9 +112,10 @@ def fallback_ocr(path, page_number, expected_pages):
         return proc.stdout.decode("utf8","replace"),"ocr",renderer
 
 
-def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False,selected_ocr_pages=None,extract_vectors=True):
+def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False,selected_ocr_pages=None,extract_vectors=True,cached_pages=None,cached_source_sha=None):
     import pymupdf
     receipt=client.download(record,path)
+    if cached_pages and receipt['sha256']!=cached_source_sha:raise ValueError('source_hash_changed')
     if receipt["sha256"] in BLOCKED:
         return receipt["sha256"],0,"known_damaged_source"
     failed_pages=0
@@ -124,20 +125,23 @@ def read_pdf(db,wa,record,client,path,page_sink=None,native_only=False,selected_
             raise ValueError("unreadable_page_tree")
         for pg in range(1,len(pdf)+1):
             try:
-                page=pdf[pg-1]
-                body=page.get_text("text",sort=True)
-                # Poppler layout keeps the columns of executed perforation tables.
-                if re.search(r"Cluster\s*#|Perforated\s+\d",body,re.I):
-                    layout=subprocess.run(["pdftotext","-f",str(pg),"-l",str(pg),"-layout","-enc","UTF-8",str(path),"-"],capture_output=True,timeout=90)
-                    if not layout.returncode:
-                        body=layout.stdout.decode("utf8","replace")
-                source="native_text"
-                if len(re.sub(r"\s","",body))<40:
-                    if native_only or (selected_ocr_pages is not None and pg not in selected_ocr_pages):
-                        body,source='', 'ocr_pending'
-                        pending_ocr+=1
-                    else:
-                        body,source=ocr(page)
+                if cached_pages and pg in cached_pages:
+                    body,source=cached_pages[pg]
+                else:
+                    page=pdf[pg-1]
+                    body=page.get_text("text",sort=True)
+                    # Poppler layout keeps the columns of executed perforation tables.
+                    if re.search(r"Cluster\s*#|Perforated\s+\d",body,re.I):
+                        layout=subprocess.run(["pdftotext","-f",str(pg),"-l",str(pg),"-layout","-enc","UTF-8",str(path),"-"],capture_output=True,timeout=90)
+                        if not layout.returncode:
+                            body=layout.stdout.decode("utf8","replace")
+                    source="native_text"
+                    if len(re.sub(r"\s","",body))<40:
+                        if native_only or (selected_ocr_pages is not None and pg not in selected_ocr_pages):
+                            body,source='', 'ocr_pending'
+                            pending_ocr+=1
+                        else:
+                            body,source=ocr(page)
             except Exception as exc:
                 if not isinstance(exc,(RuntimeError,ValueError,subprocess.TimeoutExpired)) and not type(exc).__name__.startswith('FzError'):
                     raise
