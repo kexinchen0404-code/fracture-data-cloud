@@ -23,6 +23,7 @@ PREFIX='fracture-supplement/20261208/'
 GROUPS=4
 SOURCE_PREFIX=PREFIX
 OCR_PREFIX='fracture-ocr/20261211/'
+FOCUS_PREFIX='stage-cluster-focused/20261211/'
 EXTRA_NAMES=re.compile(r'_(?:PST|FTLR)(?:_|\.)|pressure|flowback|fractur|perforat|stimulat|completion',re.I)
 TAGS={
     'stage_cluster':r'perforat|\bcluster\b|frac(?:ture)?\s+stage|interval\s*(?:number|#)',
@@ -163,6 +164,24 @@ def diagnose(group):
         print('Source diagnosis',group,item['wa'],result.get('container'),result.get('poppler_pages'),result.get('pdfium_pages'),flush=True)
 
 
+def make_focus_plan():
+    store.PREFIX=PREFIX
+    if store.get('plan'):return
+    request=store.get('request')
+    if not request or not request.get('reports'):raise ValueError('Missing source-grounded cluster queue')
+    original=at(SOURCE_PREFIX,store.get,'plan');groups={}
+    for group in range(GROUPS):
+        items=[x for x in request['reports'] if int(x['wa'])%GROUPS==group]
+        items.sort(key=lambda x:(len(x['selected_ocr_pages']),int(x['wa']),x['path']))
+        parts=list(store.chunks(items));store.write([('queue/'+str(group)+'/'+str(i),p) for i,p in enumerate(parts)])
+        groups[str(group)]=dict(parts=len(parts),reports=len(items))
+    plan=dict(created_at=now(),groups=groups,held_sha256=original['held_sha256'],task_requirements_key='project/task-mainline',
+              method='All native text plus targeted OCR of explicit cluster-count pages and neighbours; eight independent workers; no cluster depths inferred from counts.',
+              selected_ocr_pages=sum(len(x['selected_ocr_pages']) for x in request['reports']),source_reports=len(request['reports']),
+              target_wells=len({x['wa'] for x in request['reports']}),numerical_imputation=False)
+    store.write([('plan',plan)]);print(json.dumps(plan),flush=True)
+
+
 def make_plan():
     store.PREFIX=inventory.PREFIX
     summary=store.get('summary')
@@ -275,6 +294,7 @@ def run(group,seconds):
             counts[saved['state']]+=1;finished+=1;continue
         folder=str(PurePosixPath(item['path']).parent)
         phase='recover_saved_archive'
+        report_started=time.monotonic()
         try:
             if saved and saved.get('page_count') and PREFIX==SOURCE_PREFIX:
                 recovered=recover_archive(ref,saved,item)
@@ -296,7 +316,9 @@ def run(group,seconds):
                     phase='read_pdf'
                     sink=lambda page,source,body:db.execute('INSERT INTO source_text VALUES (?,?,?)',(page,source,body))
                     sha,n,state=reader.read_pdf(db,item['wa'],record,client,Path(scratch)/'report.pdf',
-                                               page_sink=sink,native_only=item['lane']=='native_priority')
+                                               page_sink=sink,native_only=item['lane']=='native_priority',
+                                               selected_ocr_pages=set(item['selected_ocr_pages']) if 'selected_ocr_pages' in item else None,
+                                               extract_vectors=PREFIX!=FOCUS_PREFIX)
                 if item.get('expected_source_sha256') and sha!=item['expected_source_sha256']:raise ValueError('source_hash_changed')
                 assert db.execute('SELECT COUNT(*) FROM pages').fetchone()[0]==n
                 assert db.execute('SELECT COUNT(*) FROM source_text').fetchone()[0]==n
@@ -306,7 +328,8 @@ def run(group,seconds):
                 text_info=save_text(db,ref)
                 assert sum(text_info['page_sources'].values())==n
                 manifest.update(source_text=text_info,text_archive_verified=True,lane=item['lane'],
-                                inventory_source=item,verified_at=now(),parameter_review='candidate_requires_well_event_stage_cluster_validation')
+                                inventory_source=item,verified_at=now(),elapsed_seconds=round(time.monotonic()-report_started,3),
+                                parameter_review='candidate_requires_well_event_stage_cluster_validation')
                 phase='save_manifest'
                 store.write([(ref,manifest)])
                 assert store.get(ref)==manifest
@@ -340,7 +363,7 @@ def summarize():
                queued_reports=sum(g['reports'] for g in plan['groups'].values()),saved_reports=reports,report_states=dict(counts),
                page_sources=dict(page_sources),candidate_page_tags=dict(tags),candidate_evidence=evidence,progress=progress,
                task_requirements_key='project/task-mainline',numerical_imputation=False,
-               scope='Selected stage-cohort or fracture/perforation/FDI-tagged reports with OCR gaps.' if PREFIX==OCR_PREFIX else 'Missing core reports and priority pressure/flowback/name-hinted PDFs only. Other editable-PDF search remains separate.',
+               scope='Source-grounded cluster-count cohort: full native text and selected OCR only; unselected scanned pages remain pending.' if PREFIX==FOCUS_PREFIX else 'Selected stage-cohort or fracture/perforation/FDI-tagged reports with OCR gaps.' if PREFIX==OCR_PREFIX else 'Missing core reports and priority pressure/flowback/name-hinted PDFs only. Other editable-PDF search remains separate.',
                complete_stage_cluster_extraction=False,workbook_merged=False,
                note='Stored source text prepares missing-field recovery. OCR-pending pages, source gaps and candidate identities remain explicit.')
     store.write([('summary',value)]);print(json.dumps(value),flush=True)
@@ -348,11 +371,14 @@ def summarize():
 
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--phase',choices=['plan','run','summary','diagnose'],required=True)
-    p.add_argument('--group',type=int,choices=range(GROUPS));p.add_argument('--seconds',type=int,default=16500)
-    p.add_argument('--ocr',action='store_true');a=p.parse_args()
-    if a.ocr:PREFIX=OCR_PREFIX
+    p.add_argument('--group',type=int,choices=range(8));p.add_argument('--seconds',type=int,default=16500)
+    mode=p.add_mutually_exclusive_group();mode.add_argument('--ocr',action='store_true');mode.add_argument('--focus',action='store_true');a=p.parse_args()
+    if a.focus:PREFIX=FOCUS_PREFIX;GROUPS=8
+    elif a.ocr:PREFIX=OCR_PREFIX
+    if a.group is not None and a.group>=GROUPS:p.error('Group outside selected plan')
     if a.phase=='plan':
-        if a.ocr:make_ocr_plan()
+        if a.focus:make_focus_plan()
+        elif a.ocr:make_ocr_plan()
         else:make_plan()
     elif a.phase in ('run','diagnose'):
         if a.group is None:p.error('--group required')
