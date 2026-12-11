@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from bcer_bulk import REPORT, parameter_candidates, revision, stage_label, vector_features
 from bcer_client import BCERClient, SourceError
 from perforation_clusters import BLOCK as NUMBERED_PERFORATION_BLOCK
+from stage_cluster_templates import regions as stage_regions, extra_fields as stage_extra_fields
 import private_report_store as store
 
 STAGE = re.compile(r"\b(?:frac(?:ture)?\s+stage|stage\s*#|interval\s*#)\s*[:#-]?\s*(\d+(?:\.\d+)?)\b",re.I)
@@ -29,8 +30,12 @@ def collect_page(body):
     stages=set(STAGE.findall(body))
     st=next(iter(stages)) if len(stages)==1 else stage_label(body) if not stages else None
     records=[]
-    for key,val,unit,raw in parameter_candidates(body):
-        records.append((st,key,val,unit,raw))
+    scoped=stage_regions(body)
+    for stage,region in scoped if scoped is not None else [(st,body)]:
+        for key,val,unit,raw in parameter_candidates(region):
+            records.append((stage,key,val,unit,raw))
+        if scoped is not None and stage is not None:
+            records.extend((stage,key,val,unit,raw) for key,val,unit,raw in stage_extra_fields(region))
     for line in body.splitlines():
         for m in CLUSTER.finditer(line):
             records.append((st,"executed_cluster_count" if m[1] else "labelled_cluster_count",int(m[1] or m[3]),"clusters",line.strip()[:460]))
