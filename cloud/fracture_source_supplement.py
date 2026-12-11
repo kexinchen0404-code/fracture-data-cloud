@@ -24,6 +24,7 @@ GROUPS=4
 SOURCE_PREFIX=PREFIX
 OCR_PREFIX='fracture-ocr/20261211/'
 FOCUS_PREFIX='stage-cluster-focused/20261211/'
+DEEP_PREFIX='stage-cluster-complete/20261211/'
 EXTRA_NAMES=re.compile(r'_(?:PST|FTLR)(?:_|\.)|pressure|flowback|fractur|perforat|stimulat|completion',re.I)
 TAGS={
     'stage_cluster':r'perforat|\bcluster\b|frac(?:ture)?\s+stage|interval\s*(?:number|#)',
@@ -176,10 +177,30 @@ def make_focus_plan():
         parts=list(store.chunks(items));store.write([('queue/'+str(group)+'/'+str(i),p) for i,p in enumerate(parts)])
         groups[str(group)]=dict(parts=len(parts),reports=len(items))
     plan=dict(created_at=now(),groups=groups,held_sha256=original['held_sha256'],task_requirements_key='project/task-mainline',
-              method='All native text plus targeted OCR of explicit cluster-count pages and neighbours; eight independent workers; no cluster depths inferred from counts.',
+              method='Complete remaining scanned pages while reusing SHA-matched text; eight workers; no cluster depths inferred from counts.' if PREFIX==DEEP_PREFIX else 'All native text plus targeted OCR of explicit cluster-count pages and neighbours; eight independent workers; no cluster depths inferred from counts.',
               selected_ocr_pages=sum(len(x['selected_ocr_pages']) for x in request['reports']),source_reports=len(request['reports']),
               target_wells=len({x['wa'] for x in request['reports']}),numerical_imputation=False)
+    if PREFIX==DEEP_PREFIX:plan.update(additional_ocr_pages=sum(x['remaining_ocr_pages'] for x in request['reports']),expected_reused_pages=sum(x['reused_pages_expected'] for x in request['reports']))
     store.write([('plan',plan)]);print(json.dumps(plan),flush=True)
+
+
+def cached_pages(item):
+    key=item.get('reuse_text_manifest')
+    if not key:return None
+    m=at('',store.get,key)
+    assert m['text_archive_verified'] and m['source_sha256']==item['expected_source_sha256']
+    pages=defaultdict(dict);modes={}
+    for i in range(m['source_text']['parts']):
+        packed=at('',store.get,key+'/source-text/'+str(i));raw=zlib.decompress(base64.b64decode(packed['data']))
+        assert hashlib.sha256(raw).hexdigest()==packed['sha256']
+        for pg,mode,segment,body,tags in json.loads(raw):
+            if mode not in ('native_text','ocr','blank_render'):continue
+            assert segment not in pages[pg];pages[pg][segment]=body;modes[pg]=mode
+    result={}
+    for pg,segments in pages.items():
+        assert set(segments)==set(range(len(segments)))
+        result[pg]=(''.join(segments[i] for i in range(len(segments))),modes[pg])
+    return result
 
 
 def make_plan():
@@ -312,13 +333,15 @@ def run(group,seconds):
                 continue
             db=database()
             try:
+                previous_pages=cached_pages(item)
                 with tempfile.TemporaryDirectory() as scratch:
                     phase='read_pdf'
                     sink=lambda page,source,body:db.execute('INSERT INTO source_text VALUES (?,?,?)',(page,source,body))
                     sha,n,state=reader.read_pdf(db,item['wa'],record,client,Path(scratch)/'report.pdf',
                                                page_sink=sink,native_only=item['lane']=='native_priority',
                                                selected_ocr_pages=set(item['selected_ocr_pages']) if 'selected_ocr_pages' in item else None,
-                                               extract_vectors=PREFIX!=FOCUS_PREFIX)
+                                               extract_vectors=PREFIX!=FOCUS_PREFIX,cached_pages=previous_pages,
+                                               cached_source_sha=item.get('expected_source_sha256'))
                 if item.get('expected_source_sha256') and sha!=item['expected_source_sha256']:raise ValueError('source_hash_changed')
                 assert db.execute('SELECT COUNT(*) FROM pages').fetchone()[0]==n
                 assert db.execute('SELECT COUNT(*) FROM source_text').fetchone()[0]==n
@@ -329,6 +352,7 @@ def run(group,seconds):
                 assert sum(text_info['page_sources'].values())==n
                 manifest.update(source_text=text_info,text_archive_verified=True,lane=item['lane'],
                                 inventory_source=item,verified_at=now(),elapsed_seconds=round(time.monotonic()-report_started,3),
+                                reused_text_pages=len(previous_pages or {}),
                                 parameter_review='candidate_requires_well_event_stage_cluster_validation')
                 phase='save_manifest'
                 store.write([(ref,manifest)])
@@ -377,12 +401,13 @@ def summarize():
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--phase',choices=['plan','run','summary','diagnose'],required=True)
     p.add_argument('--group',type=int,choices=range(8));p.add_argument('--seconds',type=int,default=16500)
-    mode=p.add_mutually_exclusive_group();mode.add_argument('--ocr',action='store_true');mode.add_argument('--focus',action='store_true');a=p.parse_args()
-    if a.focus:PREFIX=FOCUS_PREFIX;GROUPS=8
+    mode=p.add_mutually_exclusive_group();mode.add_argument('--ocr',action='store_true');mode.add_argument('--focus',action='store_true');mode.add_argument('--deep',action='store_true');a=p.parse_args()
+    if a.deep:FOCUS_PREFIX=DEEP_PREFIX;PREFIX=FOCUS_PREFIX;GROUPS=8
+    elif a.focus:PREFIX=FOCUS_PREFIX;GROUPS=8
     elif a.ocr:PREFIX=OCR_PREFIX
     if a.group is not None and a.group>=GROUPS:p.error('Group outside selected plan')
     if a.phase=='plan':
-        if a.focus:make_focus_plan()
+        if a.focus or a.deep:make_focus_plan()
         elif a.ocr:make_ocr_plan()
         else:make_plan()
     elif a.phase in ('run','diagnose'):
