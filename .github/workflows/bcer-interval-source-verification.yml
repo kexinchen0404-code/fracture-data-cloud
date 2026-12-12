@@ -12,7 +12,11 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: {group: [0,1,2,3]}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -25,5 +29,6 @@ jobs:
           BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
           OMP_THREAD_LIMIT: 1
+          GROUP: ${{ matrix.group }}
         run: python -u cloud/verify_interval_sources.py
 
