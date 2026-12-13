@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from bcer_bulk import REPORT, parameter_candidates, revision, stage_label, vector_features
 from bcer_client import BCERClient, SourceError
 from perforation_clusters import BLOCK as NUMBERED_PERFORATION_BLOCK
-from stage_cluster_templates import regions as stage_regions, extra_fields as stage_extra_fields
+from stage_cluster_templates import regions as stage_regions, extra_fields as stage_extra_fields, executed_intervals
 import private_report_store as store
 
 STAGE = re.compile(r"\b(?:frac(?:ture)?\s+stage|stage\s*#|interval\s*#)\s*[:#-]?\s*(\d+(?:\.\d+)?)\b",re.I)
@@ -57,6 +57,8 @@ def collect_page(body):
         if 0<a<b and int(stage)>0 and cid>0 and key not in seen:
             records.append((stage,'perforated_cluster_row',None,'mKB',json.dumps(dict(date=date,cluster=cid,top_mKB=a,bottom_mKB=b,gun_fields=None),ensure_ascii=False)))
             seen.add(key)
+    for stage,evidence in executed_intervals(body):
+        records.append((stage,'executed_perforation_interval_row',None,'mKB',json.dumps(evidence,ensure_ascii=False)))
     return st,records
 
 
