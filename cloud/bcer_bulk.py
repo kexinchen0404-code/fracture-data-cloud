@@ -114,7 +114,13 @@ def parameter_candidates(text):
         pattern=r'(?im)\b(?:'+label+r')[^\S\r\n]*[:=]?[^\S\r\n]*(-?\d+(?:\.\d+)?)[^\S\r\n]*'+unit+(r'(?![A-Za-z])' if kind!='count' else r'(?![\d.])')
         for m in re.finditer(pattern,text):
             value=float(m[1])
-            if math.isfinite(value):result.append((parameter,value,m[2] or 'count',m[0][:240]))
+            field=parameter;literal=m[0]
+            if parameter=='isip':
+                prefix=text[text.rfind('\n',0,m.start())+1:m.start()]
+                delayed=re.search(r'\b\d+(?:\.\d+)?\s*(?:min(?:ute)?s?|sec(?:ond)?s?)\s*$',prefix,re.I)
+                if delayed:
+                    field='delayed_shut_in_pressure';literal=delayed[0]+m[0]
+            if math.isfinite(value):result.append((field,value,m[2] or 'count',literal[:240]))
     return result
 
 def stage_label(text):
@@ -383,3 +389,4 @@ def main():
     finally:db.close()
 
 if __name__=='__main__':main()
+
