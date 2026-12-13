@@ -1,7 +1,11 @@
 """Recheck only requested source pages; raw PDFs/images remain temporary."""
 import hashlib
+import csv
+from collections import defaultdict
+import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,9 +16,48 @@ import private_report_store as store
 
 PREFIX='stage-cluster-verification/20261212/'
 
+def ocr(image,mode,*args):
+    result=subprocess.run(['tesseract','stdin','stdout','-l','eng','--psm',str(mode),*args],
+                          input=image,capture_output=True,timeout=150,check=True)
+    return result.stdout.decode('utf8','replace')
+
+
+def review_lines(page,image,targets):
+    """Read the original line at higher resolution, retaining its page coordinates."""
+    page_width=round(page.rect.width*400/72)
+    page_height=round(page.rect.height*400/72)
+    found=defaultdict(list)
+    rows=csv.DictReader(io.StringIO(ocr(image,3,'tsv')),delimiter='\t')
+    for word in rows:
+        if word['level']=='5' and word['text'].strip():
+            found[tuple(word[k] for k in ('block_num','par_num','line_num'))].append(word)
+    results=[]
+    for target in targets:
+        tokens=set(target['tokens'])
+        hits=[]
+        for words in found.values():
+            line=' '.join(w['text'] for w in words)
+            if not (tokens & set(re.findall(r'\d+(?:\.\d+)?',line))) or not re.search(r'm\s*kb|shots?',line,re.I):
+                continue
+            min_x=min(int(w['left']) for w in words); min_y=min(int(w['top']) for w in words)
+            max_x=max(int(w['left'])+int(w['width']) for w in words)
+            max_y=max(int(w['top'])+int(w['height']) for w in words)
+            import pymupdf as fitz
+            bounds=[max(0,min_x-35),max(0,min_y-10),min(page_width,max_x+70),min(page_height,max_y+10)]
+            if page.rotation:
+                continue
+            box=fitz.Rect(*(coord*72/400 for coord in bounds))
+            checks={}
+            for dpi in (500,650):
+                patch=page.get_pixmap(dpi=dpi,clip=box,colorspace=fitz.csGRAY,alpha=False)
+                checks[str(dpi)]=ocr(patch.tobytes('png'),7).strip()
+            hits.append(dict(line_400dpi=line,box_pt=list(box),line_reads=checks))
+        results.append(dict(target=target,hits=hits))
+    return results
+
 def main():
     import pymupdf as fitz
-    store.PREFIX=PREFIX
+    store.PREFIX=os.environ.get('VERIFY_PREFIX',PREFIX)
     request=store.get('request');client=BCERClient();client.login();done=0
     group=int(os.environ.get('GROUP','-1'))
     selected=[m for m in request['reports'] if group<0 or int(m['wa'])%4==group]
@@ -37,11 +80,12 @@ def main():
                     # Higher resolution and two segmentation settings, without inferred digits.
                     pix=page.get_pixmap(dpi=400,colorspace=fitz.csGRAY,alpha=False)
                     image=pix.tobytes('png');passes={}
-                    for mode in (3,6):
-                        p=subprocess.run(['tesseract','stdin','stdout','-l','eng','--psm',str(mode)],input=image,capture_output=True,timeout=150,check=True)
-                        passes[str(mode)]=p.stdout.decode('utf8','replace')
-                    rows.append(dict(page=pg,native_text=page.get_text(),ocr_400dpi=passes,
-                                     method='same source image; two segmentation passes are not independent measurements'))
+                    for mode in (3,6):passes[str(mode)]=ocr(image,mode)
+                    row=dict(page=pg,native_text=page.get_text(),ocr_400dpi=passes,
+                             method='same source image; two segmentation passes are not independent measurements')
+                    targets=item.get('line_targets',{}).get(str(pg))
+                    if targets:row['line_review']=review_lines(page,image,targets)
+                    rows.append(row)
         value=dict(wa=item['wa'],path=item['path'],source_sha256=item['source_sha256'],modified=item['modified'],pages=rows,
                    state='source_hash_verified_higher_resolution_ocr',numerical_imputation=False)
         store.write([(key,value)]);assert store.get(key)==value
