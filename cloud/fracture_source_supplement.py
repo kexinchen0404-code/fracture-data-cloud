@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
@@ -23,7 +24,7 @@ PREFIX='fracture-supplement/20261208/'
 GROUPS=4
 SOURCE_PREFIX=PREFIX
 OCR_PREFIX='fracture-ocr/20261211/'
-FOCUS_PREFIX='stage-cluster-focused/20261211/'
+FOCUS_PREFIX=os.environ.get('BCER_FOCUS_PREFIX','stage-cluster-focused/20261211/')
 DEEP_PREFIX='stage-cluster-complete/20261211/'
 EXTRA_NAMES=re.compile(r'_(?:PST|FTLR)(?:_|\.)|pressure|flowback|fractur|perforat|stimulat|completion',re.I)
 TAGS={
