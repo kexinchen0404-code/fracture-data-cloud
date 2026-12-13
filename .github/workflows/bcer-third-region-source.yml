@@ -78,19 +78,21 @@ jobs:
                                   failures.append(page.number+1)
                                   continue
                               if len(body.strip()) and (page.number < 12 or cue.search(body)):
-                                  chosen.append(dict(page=page.number+1, text=body))
+                                  for part, start in enumerate(range(0,len(body),10000)):
+                                      chosen.append(dict(page=page.number+1, part=part, text=body[start:start+10000]))
                   pieces = [(key+'/text/'+str(number), rows) for number, rows in enumerate(store.chunks(chosen))]
                   store.write(pieces)
                   manifest = dict(state='complete', wa=wa, path=source, sha256=item['source_sha256'],
                                   modified=item['modified'], page_count=item['page_count'], failed_pages=failures,
-                                  text_pages=len(chosen), parts=len(pieces),
+                                  text_pages=len({row['page'] for row in chosen}), text_records=len(chosen), parts=len(pieces),
                                   content_sha256=hashlib.sha256(store.encode(chosen).encode()).hexdigest())
                   store.write([(key,manifest)])
                   assert store.get(key) == manifest
                   finished.append(wa)
                   print('Verified source pages',len(chosen),flush=True)
               except Exception as exc:
-                  store.write([(key,dict(state='needs_review',wa=wa,problem=type(exc).__name__))])
+                  issue = str(exc) if str(exc) == 'Private record exceeds chunk limit' else type(exc).__name__
+                  store.write([(key,dict(state='needs_review',wa=wa,problem=issue))])
                   print('Source exception',type(exc).__name__,flush=True)
           store.write([('run/'+str(group),dict(state='finished',accepted=finished))])
           PY
