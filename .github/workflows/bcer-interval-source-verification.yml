@@ -30,5 +30,6 @@ jobs:
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
           OMP_THREAD_LIMIT: 1
           GROUP: ${{ matrix.group }}
+          VERIFY_PREFIX: stage-cluster-line-verification/20261213/
         run: python -u cloud/verify_interval_sources.py
 
