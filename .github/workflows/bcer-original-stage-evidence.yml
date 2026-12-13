@@ -1,0 +1,44 @@
+name: Recheck original fracture and perforating records privately
+on:
+  push:
+    branches: ['codex/bcer-all-wells']
+    paths: ['.github/workflows/bcer-original-stage-evidence.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bcer-original-stage-evidence
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: {group: [0,1,2,3]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          python -m pip install -q 'pymupdf>=1.25,<2'
+          command -v tesseract || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr)
+      - name: Verify original source hashes and recheck flagged pages
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          GROUP: ${{ matrix.group }}
+          VERIFY_PREFIX: stage-cluster-original-evidence/20261213/
+        run: python -u cloud/verify_interval_sources.py
+      - name: Find original reports in the same well directories
+        if: ${{ always() && !cancelled() }}
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          GROUP: ${{ matrix.group }}
+          VERIFY_PREFIX: stage-cluster-original-evidence/20261213/
+        run: python -u cloud/discover_original_fracture_sources.py
