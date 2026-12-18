@@ -1,11 +1,11 @@
-name: Recheck BCER tables without a date column
+name: Review BCER stage events and executed cluster rows in original context
 on:
   push:
     branches: [codex/bcer-all-wells]
     paths: ['.github/workflows/bcer-recheck-evidence-20261218.yml']
   workflow_dispatch:
 concurrency:
-  group: bcer-recheck-md-20261218
+  group: bcer-recheck-context-20261218
   cancel-in-progress: false
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
           BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
           BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
-          MD_ONLY: '1'
+          CONTEXT_ONLY: '1'
           OMP_THREAD_LIMIT: 1
           GROUP: ${{ matrix.group }}
         run: |
