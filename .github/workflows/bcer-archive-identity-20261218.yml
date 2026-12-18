@@ -1,0 +1,37 @@
+name: Verify archived BCER event identifiers across all original pages
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-archive-identity-20261218.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-archive-identity-20261218
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        group: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect event and cluster evidence from the private archive
+        env:
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          GROUP: ${{ matrix.group }}
+        run: |
+          for pass in 1 2 3; do
+            if python -u cloud/archived_event_identity.py "$GROUP"; then exit 0; fi
+            sleep 60
+          done
+          exit 1
