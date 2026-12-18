@@ -6,7 +6,8 @@ import resume_fracture_reports as q
 from verify_interval_sources import ocr
 from resume_fracture_reports import store,source
 
-DEST='stage-cluster-recheck/20261218/'
+MD_ONLY=os.environ.get('MD_ONLY')=='1'
+DEST='stage-cluster-md/20261218/' if MD_ONLY else 'stage-cluster-recheck/20261218/'
 def read(key):return q.absolute(DEST+key)
 def save(key,data):
     source.at(DEST,store.write,[(key,data)])
@@ -24,26 +25,32 @@ def page_text(ref,m):
 
 def crop_table(page):
     import pymupdf as fitz
-    dpi=320
+    if page.rotation:return None
+    dpi=400 if MD_ONLY else 320
     pix=page.get_pixmap(dpi=dpi,colorspace=fitz.csGRAY,alpha=False)
-    words=[]
-    for word in csv.DictReader(io.StringIO(ocr(pix.tobytes('png'),6,'tsv')),delimiter='\t',quoting=csv.QUOTE_NONE):
-        s=(word.get('text') or '').strip(' _|.:,').lower()
-        if not s:continue
-        x,y,w,h=[int(word[k]) for k in ('left','top','width','height')]
-        words.append((s,x,y+h/2,w,h))
-    anchors=[]
-    for name,x,y,w,h in words:
-        if name!='date':continue
-        row=sorted([a for a in words if a[1]>=x and abs(a[2]-y)<max(17,h*.84)],key=lambda a:a[1])
-        header=' '.join(a[0] for a in row)
-        if not re.search(r'date.{0,5}top\s*m[do].{0,22}(?:btm|bottom|bim|bt)\s*m[do]',header):continue
-        ends=[a for a in row if a[0].startswith(('phase','charge','formation','shots'))]
-        right=ends[-1][1]+ends[-1][3] if ends else min(pix.width,x+int(pix.width*.38))
-        left=max(0,x-max(65,round(w*1.2)))
-        anchors.append((left,max(0,y-2*h),min(right+10,pix.width),min(pix.height,y+max(80*h,pix.height*.58))))
-    if not anchors or page.rotation:return None
-    return [round(a*72/dpi,2) for a in anchors[0]]
+    image=pix.tobytes('png')
+    for psm in ((3,6,4) if MD_ONLY else (6,)):
+        words=[]
+        for word in csv.DictReader(io.StringIO(ocr(image,psm,'tsv')),delimiter='\t',quoting=csv.QUOTE_NONE):
+            s=(word.get('text') or '').strip(' _|.:,').lower()
+            if not s:continue
+            x,y,w,h=[int(word[k]) for k in ('left','top','width','height')]
+            words.append((s,x,y+h/2,w,h))
+        for name,x,y,w,h in words:
+            if MD_ONLY:
+                if not name.startswith('top'):continue
+            elif name!='date':continue
+            row=sorted([a for a in words if a[1]>=x and abs(a[2]-y)<max(17,h*.84)],key=lambda a:a[1])
+            header=' '.join(a[0] for a in row)
+            prefix='' if MD_ONLY else r'date.{0,5}'
+            if not re.search(prefix+r'top\s*m[do].{0,22}(?:btm|bottom|bim|bt)\s*m[do]',header):continue
+            ends=[a for a in row if a[0].startswith(('phase','charge','formation','shots')) and a[1]-x<pix.width*.48]
+            right=ends[-1][1]+ends[-1][3] if ends else min(pix.width,x+int(pix.width*.38))
+            has_date=any(a[0]=='date' and 0<x-a[1]<pix.width*.13 and abs(a[2]-y)<max(18,h) for a in words)
+            left=max(0,x-(round(w*4.4) if MD_ONLY and has_date else max(65,round(w*1.2))))
+            box=(left,max(0,y-2*h),min(right+int(pix.width*.02),pix.width),min(pix.height,y+max(80*h,pix.height*.70)))
+            return [round(a*72/dpi,2) for a in box]
+    return None
 
 def recheck(doc,pdf):
     import pymupdf as fitz
@@ -67,7 +74,8 @@ def recheck(doc,pdf):
             header=q.HEAD.search(text[:900])
             if not header or header[1].upper()!='MD' or q.REJECT.search(text[:header.end()]):continue
             labels.append([pg,dpi,header[0]])
-            for line in text[header.end():].splitlines():
+            tail=re.split(r'\b(?:Top\s+(?:MD|TVD)|End of Report|CASING DETAILS|PROPOSED PERFORATIONS)\b',text[header.end():],flags=re.I)[0]
+            for line in tail.splitlines():
                 if q.REJECT.search(line):continue
                 clean=re.sub(r'(?<=\d),(?=\d{3}\.)','',line)
                 mm=list(q.PAIR.finditer(clean))
@@ -109,8 +117,10 @@ def run(group):
     docs=q.load_group(group,plan['groups'][group]['parts'])
     start=q.BASE+'result/'+str(group)+'/'
     empty=source.inventory.query("SELECT result_key,json_extract(result_json,'$.source_sha256') FROM project_results WHERE project_id=? AND result_key>=? AND result_key<? AND length(result_key)=cast(? as integer) AND json_extract(result_json,'$.modes.empty_text_review')>0",[store.PROJECT,start,start[:-1]+'0',str(len(start)+64)])
-    refs={sha:key for key,sha in empty}
+    refs={} if MD_ONLY else {sha:key for key,sha in empty}
     focus=[d for d in docs if 'intervals' in d]
+    if MD_ONLY:
+        focus=[d for d in focus if not (q.absolute('stage-cluster-recheck/20261218/review/'+d['source_sha256']) or {}).get('rows')]
     items=focus+[d for d in docs if d['source_sha256'] in refs and 'intervals' not in d]
     assert len(items)==len(focus)+len(refs)
     client=source.BCERClient(delay=1.0)
