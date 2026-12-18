@@ -8,6 +8,8 @@ from resume_fracture_reports import store,source
 
 MD_ONLY=os.environ.get('MD_ONLY')=='1'
 DEST='stage-cluster-md/20261218/' if MD_ONLY else 'stage-cluster-recheck/20261218/'
+CONTEXT=os.environ.get('CONTEXT_ONLY')=='1'
+if CONTEXT:DEST='stage-cluster-context/20261218/'
 def read(key):return q.absolute(DEST+key)
 def save(key,data):
     source.at(DEST,store.write,[(key,data)])
@@ -111,15 +113,61 @@ def recover(pages,pdf,filename):
             records[-1].append(hashlib.sha256(txt.encode()).hexdigest())
     return dict(pages=records,examined=len(pages),scope='previously_empty_ocr')
 
+def review_context(doc,pdf):
+    """Locate execution context and table rows. Keep proposals separate from source fields."""
+    import pymupdf as fitz
+    h=doc['source_sha256']
+    earlier=q.absolute('stage-cluster-md/20261218/review/'+h) or q.absolute('stage-cluster-recheck/20261218/review/'+h)
+    assert earlier['source_sha256']==h and earlier['modified']==doc['modified']
+    tables=earlier['tables']
+    stage_pages={e[1] for e in doc['stages']}
+    targets={p for x in stage_pages for p in (x-1,x,x+1) if 0<p<=len(pdf)}
+    targets.update(int(i) for i in tables)
+    targets.update(e[1] for e in doc['intervals'])
+    fragments=[];audit=[];modes=collections.Counter()
+    cues=re.compile(r'\b(?:perforat\w*|cluster\w*|frac(?:ture)?\s*(?:stage|#)|stage\s*(?:number|#|[0-9])|zone\s*#?\s*\d+|interval\s*[:#]|ISIP|breakdown|DFIT|toe\s+port|shots?\b|treating\s+pressure|top\s*MD|btm\s*MD)',re.I)
+    for pg in sorted(targets):
+        page=pdf[pg-1]
+        native=page.get_text('text',sort=True)
+        views=[]
+        if len(native.strip())>=40:views.append(('native',native))
+        else:
+            dpi=max(36,min(375,int(72*6800/max(page.rect.width,page.rect.height))))
+            pix=page.get_pixmap(dpi=dpi,colorspace=fitz.csGRAY,alpha=False)
+            views.append((str(dpi)+'dpi-11',ocr(pix.tobytes('png'),11)))
+        if str(pg) in tables and not page.rotation:
+            x,y,x2,y2=tables[str(pg)]
+            box=fitz.Rect(max(0,x-20),max(0,y-5),min(x2+8,page.rect.width),min(page.rect.height,y2+125))
+            for dpi,mode in ((460,4),(510,3)):
+                image=page.get_pixmap(clip=box,dpi=dpi,colorspace=fitz.csGRAY,alpha=False)
+                views.append((str(dpi)+'dpi-'+str(mode)+'-table',ocr(image.tobytes('png'),mode)))
+        for method,body in views:
+            modes[method]+=1
+            fragments.append((pg,method,body))
+            for line in body.splitlines():
+                if cues.search(line):
+                    audit.append([pg,method,line.strip()[:600]])
+    found=q.field_candidates(doc,fragments)
+    for row in found:row['ocr_supplement']=None
+    parts={}
+    for kind,rows in [('lines',audit),('candidates',found)]:
+        chunks=list(store.chunks(rows))
+        for i,payload in enumerate(chunks):save('context/'+h+'/'+kind+'/'+str(i),dict(data=payload))
+        parts[kind]=dict(count=len(rows),chunks=len(chunks))
+    return dict(scope='context_only',examined=len(targets),pages=sorted(targets),source_tables=tables,
+                methods=dict(modes),parts=parts,stage_rows=len(doc['stages']),interval_rows=len(doc['intervals']),
+                candidate_fields=dict(collections.Counter(r['field'] for r in found)),manual_check=True)
+
 def run(group):
     import pymupdf as fitz
     plan=store.get('plan')
     docs=q.load_group(group,plan['groups'][group]['parts'])
     start=q.BASE+'result/'+str(group)+'/'
     empty=source.inventory.query("SELECT result_key,json_extract(result_json,'$.source_sha256') FROM project_results WHERE project_id=? AND result_key>=? AND result_key<? AND length(result_key)=cast(? as integer) AND json_extract(result_json,'$.modes.empty_text_review')>0",[store.PROJECT,start,start[:-1]+'0',str(len(start)+64)])
-    refs={} if MD_ONLY else {sha:key for key,sha in empty}
+    refs={} if (MD_ONLY or CONTEXT) else {sha:key for key,sha in empty}
     focus=[d for d in docs if 'intervals' in d]
-    if MD_ONLY:
+    if CONTEXT:focus.sort(key=lambda d:-len(d["stages"]))
+    elif MD_ONLY:
         focus=[d for d in focus if not (q.absolute('stage-cluster-recheck/20261218/review/'+d['source_sha256']) or {}).get('rows')]
     items=focus+[d for d in docs if d['source_sha256'] in refs and 'intervals' not in d]
     assert len(items)==len(focus)+len(refs)
@@ -144,12 +192,14 @@ def run(group):
                     path=Path(tmp)/'original.pdf'
                     assert client.download(record,path)['sha256']==h
                     with fitz.open(path) as pdf:
-                        result=recheck(d,pdf) if 'intervals' in d else recover(pages,pdf,path)
+                        result=review_context(d,pdf) if CONTEXT else recheck(d,pdf) if 'intervals' in d else recover(pages,pdf,path)
                 value=dict(result,wa=d['wa'],source_sha256=h,modified=d['modified'],checked_at=source.now(),original_values_replaced=False)
                 save(key,value)
             assert value['source_sha256']==h
             count['reports']+=1
-            if 'intervals' in d:
+            if CONTEXT:
+                count['stages']+=value['stage_rows'];count['intervals']+=value['interval_rows'];count['pages']+=value['examined']
+            elif 'intervals' in d:
                 count['focus']+=1;count['table_pages']+=len(value['tables']);count['row_reads']+=len(value['rows'])
             else:
                 count['empty_pages']+=value['examined'];count['candidates']+=sum(r[2]=='readable_candidate' for r in value['pages'])
