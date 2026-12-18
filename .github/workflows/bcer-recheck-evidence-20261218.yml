@@ -1,4 +1,4 @@
-name: Check spatial alignment of stage and pressure columns
+name: Review stage and pressure layouts using a single BCER session
 on:
   push:
     branches: [codex/bcer-all-wells]
@@ -15,11 +15,6 @@ jobs:
   extract:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        group: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,10 +30,6 @@ jobs:
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
           LAYOUT_ONLY: '1'
           OMP_THREAD_LIMIT: 1
-          GROUP: ${{ matrix.group }}
         run: |
-          for pass in 1 2 3; do
-            if python -u cloud/recheck_perforation_tables.py "$GROUP"; then exit 0; fi
-            sleep 15
-          done
-          exit 1
+          sleep 300
+          python -u cloud/recheck_perforation_tables.py serial
