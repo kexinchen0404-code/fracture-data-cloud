@@ -10,6 +10,10 @@ MD_ONLY=os.environ.get('MD_ONLY')=='1'
 DEST='stage-cluster-md/20261218/' if MD_ONLY else 'stage-cluster-recheck/20261218/'
 CONTEXT=os.environ.get('CONTEXT_ONLY')=='1'
 if CONTEXT:DEST='stage-cluster-context/20261218/'
+LAYOUT=os.environ.get('LAYOUT_ONLY')=='1'
+if LAYOUT:
+    CONTEXT=True
+    DEST='stage-cluster-layout/20261218/'
 def read(key):return q.absolute(DEST+key)
 def save(key,data):
     source.at(DEST,store.write,[(key,data)])
@@ -158,6 +162,31 @@ def review_context(doc,pdf):
                 methods=dict(modes),parts=parts,stage_rows=len(doc['stages']),interval_rows=len(doc['intervals']),
                 candidate_fields=dict(collections.Counter(r['field'] for r in found)),manual_check=True)
 
+def layout_targets(doc):
+    return sorted({x[1] for x in doc['stages'] if x[6] or x[2]=='breakdown_pressure' or x[7].startswith('仍待核')})
+
+def review_layout(doc,pdf):
+    """Preserve word positions for resolving adjacent columns in the same report."""
+    import pymupdf as fitz
+    saved=[]
+    for pg in layout_targets(doc):
+        page=pdf[pg-1]
+        for requested,mode in ((350,6),(430,11)):
+            dpi=min(requested,int(72*7600/max(page.rect.width,page.rect.height)))
+            pix=page.get_pixmap(dpi=dpi,colorspace=fitz.csGRAY,alpha=False)
+            raw=ocr(pix.tobytes('png'),mode,'tsv')
+            words=[]
+            for w in csv.DictReader(io.StringIO(raw),delimiter='\t',quoting=csv.QUOTE_NONE):
+                if not (w.get('text') or '').strip():continue
+                words.append([int(w[k]) for k in ('left','top','width','height')]+[round(float(w['conf'])),w['text']])
+            chunks=list(store.chunks(words))
+            for i,batch in enumerate(chunks):
+                path='words/'+doc['source_sha256']+'/'+str(pg)+'/'+str(mode)+'/'+str(i)
+                save(path,dict(data=batch))
+            saved.append([pg,dpi,mode,pix.width,pix.height,len(words),len(chunks)])
+    return dict(scope='word_positions_only',examined=len(layout_targets(doc)),views=saved,
+                stage_rows=sum(r[1] in layout_targets(doc) for r in doc['stages']),interval_rows=0,manual_check=True)
+
 def run(group):
     import pymupdf as fitz
     plan=store.get('plan')
@@ -166,6 +195,7 @@ def run(group):
     empty=source.inventory.query("SELECT result_key,json_extract(result_json,'$.source_sha256') FROM project_results WHERE project_id=? AND result_key>=? AND result_key<? AND length(result_key)=cast(? as integer) AND json_extract(result_json,'$.modes.empty_text_review')>0",[store.PROJECT,start,start[:-1]+'0',str(len(start)+64)])
     refs={} if (MD_ONLY or CONTEXT) else {sha:key for key,sha in empty}
     focus=[d for d in docs if 'intervals' in d]
+    if LAYOUT:focus=[d for d in focus if layout_targets(d)]
     if CONTEXT:focus.sort(key=lambda d:-len(d["stages"]))
     elif MD_ONLY:
         focus=[d for d in focus if not (q.absolute('stage-cluster-recheck/20261218/review/'+d['source_sha256']) or {}).get('rows')]
@@ -192,7 +222,7 @@ def run(group):
                     path=Path(tmp)/'original.pdf'
                     assert client.download(record,path)['sha256']==h
                     with fitz.open(path) as pdf:
-                        result=review_context(d,pdf) if CONTEXT else recheck(d,pdf) if 'intervals' in d else recover(pages,pdf,path)
+                        result=review_layout(d,pdf) if LAYOUT else review_context(d,pdf) if CONTEXT else recheck(d,pdf) if 'intervals' in d else recover(pages,pdf,path)
                 value=dict(result,wa=d['wa'],source_sha256=h,modified=d['modified'],checked_at=source.now(),original_values_replaced=False)
                 save(key,value)
             assert value['source_sha256']==h
