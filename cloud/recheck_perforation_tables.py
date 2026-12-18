@@ -187,7 +187,7 @@ def review_layout(doc,pdf):
     return dict(scope='word_positions_only',examined=len(layout_targets(doc)),views=saved,
                 stage_rows=sum(r[1] in layout_targets(doc) for r in doc['stages']),interval_rows=0,manual_check=True)
 
-def run(group):
+def run(group,client=None):
     import pymupdf as fitz
     plan=store.get('plan')
     docs=q.load_group(group,plan['groups'][group]['parts'])
@@ -201,8 +201,10 @@ def run(group):
         focus=[d for d in focus if not (q.absolute('stage-cluster-recheck/20261218/review/'+d['source_sha256']) or {}).get('rows')]
     items=focus+[d for d in docs if d['source_sha256'] in refs and 'intervals' not in d]
     assert len(items)==len(focus)+len(refs)
-    client=source.BCERClient(delay=1.0)
-    client.login()
+    if not items or q.paused():return
+    if client is None:
+        client=source.BCERClient(delay=1.0)
+        client.login()
     count=collections.Counter()
     for d in items:
         if q.paused():return
@@ -240,4 +242,15 @@ def run(group):
     print('Checked',count['reports'],'pending',count['failed'])
     if count['failed']:raise SystemExit(2)
 
-if __name__=='__main__':run(int(sys.argv[1]))
+if __name__=='__main__':
+    if LAYOUT and sys.argv[1]=='serial':
+        if q.paused():sys.exit(0)
+        client=source.BCERClient(delay=1.5)
+        client.login()
+        failed=False
+        for group in range(8):
+            if q.paused():break
+            try:run(group,client)
+            except SystemExit:failed=True
+        if failed:sys.exit(2)
+    else:run(int(sys.argv[1]))
