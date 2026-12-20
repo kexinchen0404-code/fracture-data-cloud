@@ -46,10 +46,14 @@ def run():
                             p=pdf[pg-1];rect=p.rect
                             options=[(355,6),(465,4)] if kind=='summary' else [(420,6),(365,11)] if kind=='low' else [(370,4)]
                             timer=bool(os.environ.get('EVENT_TIMES'))
+                            details=kind=='daily' and os.environ.get('DETAIL_TABLES')
                             if timer:options=[(310,6),(435,4)]
+                            elif details:options=[(430,6),(550,4)]
                             for dpi,mode in options:
                                 if len(jobs)>=3:rows.append(jobs.pop(0).result())
                                 clip=fitz.Rect(0,0,.38*rect.width,rect.height) if timer and mode==4 and not p.rotation else rect
+                                if details and not p.rotation:
+                                    clip=fitz.Rect(rect.width*(.36 if mode==6 else .43),0,rect.width,rect.height)
                                 img,dpi=render(p,dpi,clip)
                                 jobs.append(pool.submit(capture,pg,img,dpi,mode,list(clip)))
                         rows.extend(f.result() for f in jobs)
