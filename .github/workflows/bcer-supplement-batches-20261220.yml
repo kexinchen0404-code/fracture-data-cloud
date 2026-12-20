@@ -1,0 +1,45 @@
+name: Read outstanding supplement scans in parallel and reuse existing receipts
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-supplement-batches-20261220.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-supplement-batches-20261220
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install PDF readers
+        run: |
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+          command -v tesseract && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils)
+      - name: Recheck original tables and unread pages
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          REVIEW_PART: ${{ matrix.part }}
+        run: |
+          python -u - <<'PY'
+          import re, os, time
+          time.sleep(4*int(os.environ['REVIEW_PART']))
+          import review_supplement_images as job
+          job.scan.support.DEST='stage-cluster-rescan/20261220/'
+          job.scan.interest=re.compile(job.scan.interest.pattern+r'|\b(?:perf|frac|stg)\s*#?\s*\d+|cluster.{0,20}\d|shot\s*per|top\s*MD|btm\s*MD|\b(?:PLT|SPINNER)\b|[0-9],[0-9]{3}\.\d+\s+\d,\d{3}\.\d+',re.I)
+          job.run()
+          PY
