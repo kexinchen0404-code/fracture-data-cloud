@@ -1,12 +1,21 @@
 """Re-read perforation summary tables with positions and verify distinct supporting documents."""
 from pathlib import Path
-import collections, concurrent.futures, os, tempfile
+import collections, concurrent.futures, os, re, tempfile
 from recheck_depth_sources import q, source, store, fitz, read, put, save, SUP, support, render
 
 support.DEST='stage-cluster-rescan/20261220/'
 
 def capture(pg,img,dpi,mode,rect):
     words=support.words(img,mode)
+    if os.environ.get('EVENT_TIMES'):
+        grouped=collections.defaultdict(list)
+        for x,y,w,h,c,t,g in words:grouped[g].append((x,y,w,h,c,t))
+        lines=[]
+        for row in grouped.values():
+            phrase=' '.join(v[5] for v in row)
+            if re.search(r'\d{1,2}[:/.-]\d{1,2}|\b(?:ELO|ELP|ISIP|CCL|DFIT|HCR|MD|TVD|BPI|FSM)\b|perf|frac|clus|[Ss]tage|shot|toe port|misfire|did not fire|[Pp]lug|[Oo]ffset|[Zz]one',phrase,re.I):
+                lines.append([min(v[0] for v in row),min(v[1] for v in row),max(v[0]+v[2] for v in row),max(v[1]+v[3] for v in row),phrase[:800]])
+        return [pg,dpi,mode,rect,lines]
     return [pg,dpi,mode,rect,words]
 
 def run():
@@ -36,10 +45,13 @@ def run():
                         for pg in pages:
                             p=pdf[pg-1];rect=p.rect
                             options=[(355,6),(465,4)] if kind=='summary' else [(420,6),(365,11)] if kind=='low' else [(370,4)]
+                            timer=bool(os.environ.get('EVENT_TIMES'))
+                            if timer:options=[(310,6),(435,4)]
                             for dpi,mode in options:
                                 if len(jobs)>=3:rows.append(jobs.pop(0).result())
-                                img,dpi=render(p,dpi)
-                                jobs.append(pool.submit(capture,pg,img,dpi,mode,list(rect)))
+                                clip=fitz.Rect(0,0,.38*rect.width,rect.height) if timer and mode==4 and not p.rotation else rect
+                                img,dpi=render(p,dpi,clip)
+                                jobs.append(pool.submit(capture,pg,img,dpi,mode,list(clip)))
                         rows.extend(f.result() for f in jobs)
                 assert {r[0] for r in rows}==set(pages)
                 proof=save('wl-proof/'+h,rows)
