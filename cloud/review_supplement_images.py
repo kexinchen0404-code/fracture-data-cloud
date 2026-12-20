@@ -6,7 +6,10 @@ from recheck_depth_sources import q, source, store, fitz, read, put, save, SUP
 
 def run():
     if q.paused():return
-    spec=read('scan-followup-v1')
+    shard=os.environ.get('REVIEW_PART','')
+    if shard and not shard.isdigit():raise ValueError('Invalid shard')
+    prefix='parts/'+shard+'/' if shard else ''
+    spec=read(prefix+'scan-followup-v1')
     scan.interest=re.compile(scan.interest.pattern+r'|\bFDI\b|frac[- ]?hit|fracture[- ]driven|interwell|offset.{0,55}press|press.{0,55}offset|injectiv|stimulat|\bHCR\b|\bDFIT\b|\bclu[s5]t[e3]r|breakdown pressure|\bperfs?\b',re.I)
     plan=store.get('plan');wells=collections.defaultdict(list)
     for i,g in enumerate(plan['groups']):
@@ -52,8 +55,8 @@ def run():
         except Exception as exc:
             failed.append([aliases[0],type(exc).__name__])
             if client is not None and not folders:client=None
-        put('followup-progress',dict(counts=dict(counts),failed=failed,run=os.environ['GITHUB_RUN_ID'],at=source.now()))
+        put(prefix+'followup-progress',dict(counts=dict(counts),failed=failed,run=os.environ['GITHUB_RUN_ID'],at=source.now()))
         if len(failed)>3 and not counts:break
-    put('followup-summary',dict(counts=dict(counts),failed=failed,run=os.environ['GITHUB_RUN_ID'],at=source.now()))
+    put(prefix+'followup-summary',dict(counts=dict(counts),failed=failed,run=os.environ['GITHUB_RUN_ID'],at=source.now()))
     if failed or counts['unique_pages']!=spec['expected_physical_pages'] or counts['path_pages']!=spec['expected_path_pages'] or counts['errors']:raise SystemExit(2)
 if __name__=='__main__':run()
