@@ -1,7 +1,6 @@
 """Inspect only identified LAS and plug/perf TIFF records. No inferred cluster numbers."""
-import hashlib, io, json, os, re, tempfile
+import hashlib, json, os, re, tempfile
 from pathlib import Path
-from PIL import Image
 from recheck_depth_sources import q,source,support,read,put,save,ocr
 
 support.DEST='stage-cluster-rescan/20261220/native21/'
@@ -24,34 +23,46 @@ def extract(file,ext):
                     evidence.append([0,n,line[:500]])
         receipt.append(dict(samples=samples,metadata_lines=len(evidence)))
     else:
-        with Image.open(file) as f:
-            for page in range(f.n_frames):
-                f.seek(page)
-                w,h=f.size
-                for y in range(0,h,2550):
-                    if y and y+80>=h:break
-                    box=(0,max(0,y-90),w,min(h,y+2640))
-                    part=f.crop(box).convert('L')
-                    if w>4800:part.thumbnail((4800,2800))
-                    buf=io.BytesIO();part.save(buf,format='PNG')
-                    body=ocr(buf.getvalue(),6)
-                    for line in body.splitlines():
-                        if tags.search(line):evidence.append([page+1,box[1],line.strip()[:520]])
-                    receipt.append(dict(frame=page+1,box=box,characters=len(body.strip()),text_sha=hashlib.sha256(body.encode()).hexdigest()))
+        import pyvips as v
+        v.cache_set_max_mem(96*1024*1024)
+        v.cache_set_max(32)
+        f=v.Image.tiffload(str(file),page=0,n=1,access='random')
+        frames=f.get('n-pages') if f.get_typeof('n-pages') else 1
+        if not 0<frames<=150:raise ValueError('frame count')
+        for page in range(frames):
+            if page:f=v.Image.tiffload(str(file),page=page,n=1,access='random')
+            w,h=f.width,f.height
+            if max(w,h)>2500000 or w*h>3500000000 or min(w,h)>24000:raise ValueError('frame size')
+            step=max(640,min(2800,20000000//min(w,h)))
+            for y in range(0,max(w,h),step):
+                start=max(0,y-80);end=min(max(w,h),y+step+80)
+                box=(0,start,w,end-start) if h>=w else (start,0,end-start,h)
+                tile=f.crop(*box)
+                if w>h:tile=tile.rot('d90')
+                if tile.width>3600:tile=tile.resize(3600/tile.width)
+                body=ocr(tile.write_to_buffer('.png'),6)
+                for line in body.splitlines():
+                    if tags.search(line):evidence.append([page+1,box,line.strip()[:520]])
+                receipt.append(dict(frame=page+1,box=box,characters=len(body.strip()),text_sha=hashlib.sha256(body.encode()).hexdigest()))
     return evidence,receipt
 
 def run():
     spec=read('plan');client=source.BCERClient(delay=1.6);client.login()
     failed=[];done=0
+    part=os.environ.get('TIFF_PART')
+    total=0
     for wa,indices,manifest in spec['wells']:
         if q.paused():return
         files=q.absolute(INV+wa)['files']
         assert hashlib.sha256(json.dumps(files,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()==manifest
+        if part is not None and int(wa)%2!=int(part):continue
         folders={}
         for idx in sorted(indices,key=lambda i:not files[i][0].lower().endswith('.tif')):
             if q.paused():return
             path,modified,size,kind=files[idx]
             ext=Path(path).suffix.lower()
+            if part is not None and ext!='.tif':continue
+            total+=1
             assert ext in ('.tif','.las') and kind=='native_file_index' and '/'+wa+'/' in path
             key=hashlib.sha256((path+'|'+modified).encode()).hexdigest()
             try:
@@ -74,6 +85,6 @@ def run():
                 assert meta['modified']==modified and meta['path']==path
                 done+=1
             except Exception as exc:failed.append([key,type(exc).__name__])
-            put('progress',dict(files=done,total=spec['count'],failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
-    if failed or done!=spec['count']:raise SystemExit(2)
+            put('progress' if part is None else 'tiff-'+part,dict(files=done,total=spec['count'] if part is None else total,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+    if failed or done!=(spec['count'] if part is None else total):raise SystemExit(2)
 if __name__=='__main__':run()
