@@ -43,7 +43,7 @@ def extract(file,ext):
                 body=ocr(tile.write_to_buffer('.png'),6)
                 for line in body.splitlines():
                     if tags.search(line):evidence.append([page+1,box,line.strip()[:520]])
-                receipt.append(dict(frame=page+1,box=box,characters=len(body.strip()),text_sha=hashlib.sha256(body.encode()).hexdigest()))
+                receipt.append(dict(frame=page+1,box=list(box),characters=len(body.strip()),text_sha=hashlib.sha256(body.encode()).hexdigest()))
     return evidence,receipt
 
 def run():
@@ -82,9 +82,18 @@ def run():
                               hits=len(evidence),number_candidates=sum(bool(number.search(s))for _,_,s in evidence),
                               checked_at=source.now(),original_values_replaced=False)
                     put('file/'+key,meta)
-                assert meta['modified']==modified and meta['path']==path
+                assert meta['modified']==modified and meta['path']==path and meta['size']==size
+                if os.environ.get('VERIFY_NATIVE'):
+                    import base64, zlib
+                    lines=0
+                    for part_no,digest in enumerate(meta['proof_hashes']):
+                        z=read('proof/'+key+'/'+str(part_no))
+                        raw=zlib.decompress(base64.b64decode(z['data']))
+                        assert hashlib.sha256(raw).hexdigest()==digest==z['sha256']
+                        lines+=len(json.loads(raw))
+                    assert lines==meta['hits'] and meta['receipt'] and not meta['original_values_replaced']
                 done+=1
             except Exception as exc:failed.append([key,type(exc).__name__])
-            put('progress' if part is None else 'tiff-'+part,dict(files=done,total=spec['count'] if part is None else total,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+            put(('verified' if os.environ.get('VERIFY_NATIVE') else 'progress') if part is None else 'tiff-'+part,dict(files=done,total=spec['count'] if part is None else total,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
     if failed or done!=(spec['count'] if part is None else total):raise SystemExit(2)
 if __name__=='__main__':run()
