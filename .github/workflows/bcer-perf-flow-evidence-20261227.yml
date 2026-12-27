@@ -1,0 +1,118 @@
+name: Check remaining spinner, production and plug logs on one core
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-perf-flow-evidence-20261227.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-perf-flow-evidence-20261227
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow pyvips
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr libvips-dev
+      - name: Read only unverified native records
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          from recheck_depth_sources import source, q, support, read, put, save
+          from pathlib import Path
+          import hashlib, os, tempfile, re, subprocess, json
+          import pyvips
+          assert len(os.sched_getaffinity(0))==1
+          support.DEST='stage-cluster-rescan/20261227/flow-extra/'
+          prior='stage-cluster-rescan/20261220/native21/file/'
+          inv='stage-cluster-complements/20261219/inventory/'
+          known={(v['path'],v['modified'])for _,v in source.inventory.catalog_records(prior)}
+          assert len(known)>=92
+          rx=re.compile(r'SPINNER|PRODUCTION ANALYSIS|SET PLUG',re.I)
+          cue=re.compile(r'clu[s5]t|clstr|stag[e3]|stg\b|zone|perfor|perf\b|shot|bridg|plug|m\s*KB|fired|misfire|injection|inflow|outflow|flow\s*profil|spinner|contrib|production|allocation|entry|yield|percentage|flow.rate|temp|interpret|fluid|cumulative|PLT\b|tracer|fluid.entry|entry.point|frac.hit|offset.*pressure|pressure.*offset|(?:20\d\d|19\d\d)[/ -]|\d{4}[.,]\d+',re.I)
+          pending=[]
+          for _,record in source.inventory.catalog_records(inv):
+              for path,version,size,state in record['files']:
+                  if state!='native_file_index' or (path,version) in known:continue
+                  ext=Path(path).suffix.upper()
+                  if ext=='.TIF' and rx.search(path):
+                      pending.append([record['wa'],path,version,size])
+          pending.sort(key=lambda v:(not v[1].upper().endswith('.TIF'),v[0],v[1]))
+          assert 0<len(pending)<=8
+          def examine(p,ext):
+              if ext=='.TIF':
+                  im=pyvips.Image.new_from_file(str(p),access='random')
+                  if im.width>20000 or im.height>800000:raise ValueError('unsupported dimensions')
+                  for y in range(0,im.height,2700):
+                      high=min(im.height-y,2880)
+                      strip=im.crop(0,y,im.width,high)
+                      if strip.width>4600:strip=strip.resize(4600/strip.width)
+                      cp=subprocess.run(['tesseract','stdin','stdout','--psm','6'],input=strip.write_to_buffer('.png'),capture_output=True,timeout=90,check=True)
+                      text=cp.stdout.decode('utf8','replace')
+                      yield [y,y+high,len(text),[s[:500]for s in text.splitlines()if cue.search(s)],hashlib.sha256(cp.stdout).hexdigest()]
+              else:
+                  with p.open('r',encoding='latin1') as fp:
+                      lines=[];data=False;cnt=0
+                      for i,line in enumerate(fp,1):
+                          if ext=='.LAS' and line.strip().upper().startswith('~A'):data=True
+                          if data and not line.lstrip().startswith(('#','~')):
+                              cnt+=1
+                              continue
+                          if cue.search(line) or (ext=='.CSV' and i==1) or re.search(r'^\s*(?:DATE|RUN|WELL|STRT|STOP|DEPT|TIME|UWI|STEP|FLW|~C)',line,re.I):
+                              lines.append([i,line.strip()[:480]])
+                      yield ['header',cnt,lines]
+          client=source.BCERClient(delay=1.2)
+          if q.paused():raise SystemExit('paused')
+          client.login()
+          folders={};done=0;failed=[]
+          def checkpoint():
+              put('progress',dict(planned=len(pending),done=done,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+          checkpoint()
+          for wa,path,version,size in pending:
+              if q.paused():break
+              k=hashlib.sha256((path+'|'+version+'|'+str(size)).encode()).hexdigest()
+              try:
+                  if read('receipt/'+k):done+=1;continue
+                  folder=path.rsplit('/',1)[0]
+                  if folder not in folders:folders[folder]={x['full_path']:x for x in client.list_folder(folder)}
+                  ent=folders[folder][path]
+                  assert client.iso_date(ent['LastModified'])==version and int(ent['Size'])==size
+                  with tempfile.TemporaryDirectory()as temp:
+                      ext=Path(path).suffix.upper()
+                      p=Path(temp)/('raw'+ext.lower())
+                      h=client.download(ent,p)['sha256']
+                      assert p.stat().st_size==size and hashlib.sha256(p.read_bytes()).hexdigest()==h
+                      if ext=='.TIF':
+                          im=pyvips.Image.new_from_file(str(p));dims=[im.width,im.height,im.get('n-pages')if im.get_typeof('n-pages')else 1]
+                          assert dims[2]==1
+                      else:dims=None
+                      parts=list(examine(p,ext))
+                      assert parts
+                      hashes=save('proof/'+k,parts)
+                      put('receipt/'+k,dict(wa=wa,path=path,modified=version,size=size,source_sha256=h,proof_hashes=hashes,units=len(parts),dimensions=dims,at=source.now(),original_values_replaced=False))
+                      done+=1
+              except Exception as exc:
+                  failed.append([k,type(exc).__name__])
+              checkpoint()
+          checkpoint()
+          if failed:raise SystemExit(2)
+          PY
