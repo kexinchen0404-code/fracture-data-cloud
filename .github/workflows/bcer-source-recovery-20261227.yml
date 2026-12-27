@@ -1,0 +1,127 @@
+name: Check remaining source formats with private receipts
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-source-recovery-20261227.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-source-recovery-20261227
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow olefile xlrd
+          command -v tesseract && command -v antiword && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils antiword)
+      - name: Read outstanding containers with one CPU
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          """Recover text evidence from the diagnosed exceptions only. Never infer page order."""
+          from recheck_depth_sources import source, q, support, read, put, save, fitz
+          from pathlib import Path
+          import os, re, tempfile, subprocess, hashlib, io
+          import olefile, xlrd
+          support.DEST = 'fracture-recovery/20261227/'
+          assert len(os.sched_getaffinity(0)) == 1
+          base = source.PREFIX
+          client = source.BCERClient(delay=1.6)
+          
+          def content(path, diag):
+              raw=path.read_bytes()
+              if diag['container']=='pdf':
+                  if b'/Encrypt' in raw:
+                      return 'protected_or_encryption_marker',[]
+                  with fitz.open(stream=raw,filetype='pdf') as pdf:
+                      if pdf.needs_pass: return 'protected',[]
+                      pages=len(pdf)
+                      if not 0<pages<=1500: return 'invalid_page_count',[]
+                      text=[]
+                      for n,p in enumerate(pdf,1):
+                          body=p.get_text().strip()
+                          if body:text.append([n,body])
+                      return ('pdf_text' if len(text)==pages else 'partial_pdf_text'),text
+              if olefile.isOleFile(str(path)):
+                  with olefile.OleFileIO(str(path)) as doc:
+                      if doc.exists('EncryptedPackage'):return 'protected',[]
+                      if doc.exists('Workbook') or doc.exists('Book'):
+                          book=xlrd.open_workbook(file_contents=raw,on_demand=True)
+                          rows=[]
+                          for sh in book.sheets():
+                              for i in range(sh.nrows):
+                                  values=[str(v) for v in sh.row_values(i)]
+                                  if any(values):rows.append([sh.name+'!'+str(i+1),'\t'.join(values)])
+                          book.release_resources()
+                          return 'xls_cached_values',rows
+                      if doc.exists('WordDocument'):
+                          res=subprocess.run(['antiword',str(path)],capture_output=True,timeout=40)
+                          if res.returncode==0:return 'doc_text',[[i,t] for i,t in enumerate(res.stdout.decode('utf8','replace').splitlines(),1) if t.strip()]
+                  return 'ole_unclassified',[]
+              if raw.startswith((b'II*\0',b'MM\0*',b'\x89PNG',b'\xff\xd8\xff')):
+                  from PIL import Image, ImageSequence
+                  rows=[]
+                  with Image.open(path) as scan:
+                      for n,page in enumerate(ImageSequence.Iterator(scan),1):
+                          if page.width*page.height>40000000 or n>100:break
+                          buf=io.BytesIO(); page.convert('L').save(buf,format='PNG')
+                          body=subprocess.run(['tesseract','stdin','stdout','--psm','6'],input=buf.getvalue(),capture_output=True,timeout=100)
+                          if body.stdout.strip():rows.append([n,body.stdout.decode('utf8','replace')])
+                  return 'image_ocr',rows
+              txt=raw.decode('utf-16' if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else 'utf-8-sig','replace')
+              if txt and sum(ch.isprintable()or ch in '\r\n\t' for ch in txt)/len(txt)>.98 and txt.count('\ufffd')<len(txt)*.01:
+                  return 'text_lines',[[n,t] for n,t in enumerate(txt.splitlines(),1)if t.strip()]
+              return 'binary_unclassified',[]
+          
+          if q.paused():raise SystemExit('paused')
+          queue=[]
+          for key,d in source.inventory.catalog_records(base+'diagnosis/'):
+              ref=key.rsplit('/',1)[1]
+              if not re.fullmatch('[a-f0-9]{64}',ref) or q.absolute(base+'report/'+ref):continue
+              if d.get('source_sha256') and not read('result/'+ref):queue.append((ref,d))
+          assert len(queue)<=4
+          if queue:client.login()
+          for ref,d in queue:
+              if q.paused():break
+              item=d['item']
+              result=dict(source_sha256=d['source_sha256'],item=item,checked_at=source.now(),original_values_replaced=False,verified_text=False,run=os.environ['GITHUB_RUN_ID'])
+              try:
+                  source.inventory.check_space()
+                  folder=item['path'].rsplit('/',1)[0]
+                  e=next(t for t in client.list_folder(folder) if t['full_path']==item['path'])
+                  assert client.iso_date(e['LastModified'])==item['modified'] and int(e['Size'])==item['bytes']
+                  with tempfile.TemporaryDirectory() as tmp:
+                      path=Path(tmp)/'source.bin'
+                      assert client.download(e,path)['sha256']==d['source_sha256']
+                      assert hashlib.sha256(path.read_bytes()).hexdigest()==d['source_sha256']
+                      result['mime']=subprocess.check_output(['file','-b','--mime-type',str(path)],timeout=10).decode().strip()
+          
+                      state,rows=content(path,d)
+                      result.update(state=state,units=len(rows),characters=sum(len(t) for _,t in rows))
+                      if rows:
+                          parts=[[n,i,t[i:i+4500]]for n,t in rows for i in range(0,len(t),4500)]
+                          result.update(proof_hashes=save('proof/'+ref,parts),verified_text=True)
+              except Exception as exc:
+                  result.update(state='unresolved',error=type(exc).__name__)
+              put('result/'+ref,result)
+              print('Checked exception',result['state'],result.get('units',0),flush=True)
+          PY
