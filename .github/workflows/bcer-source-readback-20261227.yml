@@ -1,0 +1,127 @@
+name: Check structure and extract recoverable text from unresolved sources
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-source-readback-20261227.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-source-readback-20261227
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow pypdf
+          command -v tesseract && command -v antiword && command -v pdftotext || (sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr poppler-utils antiword)
+      - name: Read outstanding containers with one CPU
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          """Recover text evidence from the diagnosed exceptions only. Never infer page order."""
+          from recheck_depth_sources import source, q, support, read, put, save, fitz
+          from pathlib import Path
+          import os, re, tempfile, subprocess, hashlib, io
+          import zipfile
+          support.DEST = 'fracture-recovery/20261227/fallback/'
+          assert len(os.sched_getaffinity(0)) == 1
+          base = source.PREFIX
+          client = source.BCERClient(delay=1.6)
+          
+          def content(path, diag):
+              import logging, warnings
+              import pypdf
+              logging.disable(logging.CRITICAL)
+              warnings.filterwarnings("ignore")
+              raw=path.read_bytes()
+              result.update(pdf_offset=raw.find(b'%PDF-'),pdf_eof=raw.rfind(b'%%EOF'),page_markers=len(re.findall(rb'/Type\s*/Page\b',raw)),null_bytes=raw.count(b'\0'),zip_container=zipfile.is_zipfile(path))
+              if 0 <= result['pdf_offset'] < 4096:
+                  if b'/Encrypt' in raw:return 'protected_or_encryption_marker',[]
+                  try:
+                      pdf=pypdf.PdfReader(path,strict=False)
+                      if pdf.is_encrypted:return 'protected',[]
+                      n=len(pdf.pages)
+                      result.update(pages=n)
+                      if not 0<n<1500:return 'invalid_page_count',[]
+                      text=[]
+                      for i,page in enumerate(pdf.pages,1):
+                          try:t=page.extract_text().strip()
+                          except Exception:continue
+                          if t:text.append([i,t])
+                      if text:return ('native_pypdf' if len(text)==n else 'partial_pypdf'),text
+                  except Exception as err:
+                      result['pypdf_error']=type(err).__name__
+                  if raw.startswith(b'%PDF-') and result['page_markers']>0:
+                      # Preserve original files. Any recovered text is separate, without assigning page numbers.
+                      cp=subprocess.run(['pdftotext','-layout',str(path),'-'],capture_output=True,timeout=90)
+                      result['text_rc']=cp.returncode
+                      if cp.stdout.strip():return 'unverified_page_order',[[i,t]for i,t in enumerate(cp.stdout.decode('utf8','replace').split('\f'),1) if t.strip()]
+                  return 'no_readable_pdf_text',[]
+              from PIL import Image
+              try:
+                  im=Image.open(path)
+                  if im.width*im.height<35000000 and getattr(im,'n_frames',1)==1:
+                      buf=io.BytesIO();im.convert('L').save(buf,format='PNG')
+                      cp=subprocess.run(['tesseract','stdin','stdout','--psm','6'],input=buf.getvalue(),capture_output=True,timeout=80)
+                      if cp.stdout.strip():return 'raster_ocr',[[1,cp.stdout.decode('utf8','replace')]]
+              except Exception:pass
+              if raw.count(b'\0')>len(raw)//5 and len(raw)%2==0:
+                  for enc in ('utf-16-le','utf-16-be'):
+                      text=raw.decode(enc,errors='replace')
+                      if sum(32<=ord(ch)<127 or ch in '\t\r\n' for ch in text)>.95*len(text):
+                          return enc,[[i,t]for i,t in enumerate(text.splitlines(),1)if t.strip()]
+              return 'unidentified_binary',[]
+          
+          if q.paused():raise SystemExit('paused')
+          queue=[]
+          for key,d in source.inventory.catalog_records(base+'diagnosis/'):
+              ref=key.rsplit('/',1)[1]
+              if not re.fullmatch('[a-f0-9]{64}',ref) or q.absolute(base+'report/'+ref):continue
+              prior=q.absolute('fracture-recovery/20261227/result/'+ref)
+              if prior and not prior['verified_text'] and d.get('source_sha256')==prior['source_sha256'] and not read('result/'+ref):queue.append((ref,d))
+          assert len(queue)<=3
+          if queue:client.login()
+          for ref,d in queue:
+              if q.paused():break
+              item=d['item']
+              result=dict(source_sha256=d['source_sha256'],item=item,checked_at=source.now(),original_values_replaced=False,verified_text=False,run=os.environ['GITHUB_RUN_ID'])
+              try:
+                  source.inventory.check_space()
+                  folder=item['path'].rsplit('/',1)[0]
+                  e=next(t for t in client.list_folder(folder) if t['full_path']==item['path'])
+                  assert client.iso_date(e['LastModified'])==item['modified'] and int(e['Size'])==item['bytes']
+                  with tempfile.TemporaryDirectory() as tmp:
+                      path=Path(tmp)/'source.bin'
+                      assert client.download(e,path)['sha256']==d['source_sha256']
+                      assert hashlib.sha256(path.read_bytes()).hexdigest()==d['source_sha256']
+                      result['mime']=subprocess.check_output(['file','-b','--mime-type',str(path)],timeout=10).decode().strip()
+          
+                      state,rows=content(path,d)
+                      result.update(state=state,units=len(rows),characters=sum(len(t) for _,t in rows))
+                      if rows:
+                          parts=[[n,i,t[i:i+4500]]for n,t in rows for i in range(0,len(t),4500)]
+                          result.update(proof_hashes=save('proof/'+ref,parts),verified_text=True)
+              except Exception as exc:
+                  result.update(state='unresolved',error=type(exc).__name__)
+              put('result/'+ref,result)
+              print('Checked exception',result['state'],result.get('units',0),flush=True)
+          PY
