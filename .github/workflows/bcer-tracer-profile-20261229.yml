@@ -1,0 +1,100 @@
+name: Separate tracer evidence from production profile tables on one core
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-tracer-profile-20261229.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-tracer-profile-20261229
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr
+      - name: Extract tracer and production columns with source coordinates
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          from recheck_depth_sources import source, q, support, read, put, save
+          from pathlib import Path
+          import hashlib, os, tempfile, re, subprocess, json
+          import pymupdf as fitz
+          assert len(os.sched_getaffinity(0))==1
+          support.DEST='stage-cluster-rescan/20261228/tracer-profile/'
+          plan=read('plan')
+          assert plan['count']==len(plan['files'])==8 and sum(len(d['pages']) for d in plan['files'].values())==102
+          client=source.BCERClient(delay=1.4)
+          if q.paused():raise SystemExit('paused')
+          client.login()
+          done=0;failed=[];folders={};count=0
+          def checkpoint():
+              put('progress',dict(planned=102,done=done,documents=count,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+          checkpoint()
+          for h,m in plan['files'].items():
+              if q.paused():break
+              try:
+                  path=m['path'];folder=path.rsplit('/',1)[0]
+                  assert path.startswith('/WellData/') and path.lower().endswith('.pdf') and '..' not in path and '/'+m['wa']+'/' in path
+                  assert 0<int(m['size'])<310000000
+                  needed=[]
+                  for pg in m['pages']:
+                      if read('receipt/'+h+'/'+str(pg)):done+=1
+                      else:needed.append(pg)
+                  if not needed:count+=1;checkpoint();continue
+                  if folder not in folders:folders[folder]={x['full_path']:x for x in client.list_folder(folder)}
+                  ent=folders[folder][path]
+                  assert client.iso_date(ent['LastModified'])==m['modified'] and int(ent['Size'])==int(m['size'])
+                  with tempfile.TemporaryDirectory() as temp:
+                      pdf=Path(temp)/'source.pdf'
+                      assert client.download(ent,pdf)['sha256']==h
+                      with fitz.open(pdf) as doc:
+                          for pg in needed:
+                              if q.paused():raise SystemExit('paused')
+                              page=doc[pg-1]
+                              native=page.get_text('words',sort=True)
+                              scale=min(4.7,4700/max(page.rect.width,page.rect.height))
+                              mode='native';coords=[]
+                              if len(native)>45 and not page.rotation:
+                                  coords=[[round(x,2)for x in w[:4]]+[w[4],None] for w in native]
+                              else:
+                                  mode='ocr-tsv'
+                                  pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=False,colorspace=fitz.csGRAY)
+                                  cp=subprocess.run(['tesseract','stdin','stdout','--psm','4','tsv'],input=pix.tobytes('png'),capture_output=True,check=True,timeout=125)
+                                  for row in cp.stdout.decode('utf8','replace').splitlines()[1:]:
+                                      f=row.split('\t',11)
+                                      if len(f)!=12 or f[0]!='5' or not f[-1].strip():continue
+                                      x,y,w,t=map(int,f[6:10])
+                                      coords.append([round(v/scale,2)for v in (x,y,x+w,y+t)]+[f[-1],round(float(f[10]),1)])
+                              if not coords:mode='no_readable_text'
+                              key=h+'/'+str(pg)
+                              hashes=save('proof/'+key,coords) if coords else []
+                              put('receipt/'+key,dict(wa=m['wa'],page=pg,source_sha256=h,modified=m['modified'],kind=m["kind"],mode=mode,dimensions=[page.rect.width,page.rect.height],proof_hashes=hashes,units=len(coords),original_values_replaced=False))
+                              done+=1;checkpoint()
+                  count+=1;checkpoint()
+              except Exception as exc:
+                  failed.append([h,type(exc).__name__]);checkpoint()
+          checkpoint()
+          if failed or done!=102:raise SystemExit(2)
+          PY
