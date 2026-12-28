@@ -1,0 +1,98 @@
+name: Verify unresolved production log headers and interval columns on one core
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-perf-flow-detail-20261228.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-perf-flow-detail-20261228
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow pyvips
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr libvips-dev
+      - name: Read only unresolved interval-table sections
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          from recheck_depth_sources import source, q, support, read, put, save
+          from pathlib import Path
+          import hashlib, os, tempfile, re, subprocess, json
+          import pyvips
+          assert len(os.sched_getaffinity(0))==1
+          support.DEST='stage-cluster-rescan/20261228/flow-detail/'
+          import base64
+          records={v['path']:v for _,v in source.inventory.catalog_records('stage-cluster-rescan/20261227/flow-extra/receipt/')}
+          pending=[(m['wa'],p,m['modified'],m['size']) for p,m in records.items() if m['wa'] in ('28133','28266','28268','28308') and int(m['dimensions'][1])>=40000]
+          assert len(pending)==4
+          pending.sort()
+          def examine(p,ext):
+              im=pyvips.Image.new_from_file(str(p),access='random')
+              assert im.width<=2200 and im.height<150000
+              spans=[(0,1200),(2700,5400),(im.height-1400,im.height)] if wa=='28133' else [(8850,10600),(10600,12100)]
+              for lo,hi in spans:
+                  strip=im.crop(0,lo,im.width,hi-lo)
+                  light=strip.colourspace('b-w') if strip.bands>1 else strip
+                  image=(light>155).pngsave_buffer(bitdepth=1,compression=8)
+                  code=base64.b64encode(image).decode()
+                  assert len(code)<420000
+                  for pos in range(0,len(code),40000):
+                      yield [lo,hi,pos,code[pos:pos+40000],hashlib.sha256(image).hexdigest()]
+          client=source.BCERClient(delay=1.2)
+          if q.paused():raise SystemExit('paused')
+          client.login()
+          folders={};done=0;failed=[]
+          def checkpoint():
+              put('progress',dict(planned=len(pending),done=done,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+          checkpoint()
+          for wa,path,version,size in pending:
+              if q.paused():break
+              k=hashlib.sha256((path+'|'+version+'|'+str(size)).encode()).hexdigest()
+              try:
+                  if read('receipt/'+k):done+=1;continue
+                  folder=path.rsplit('/',1)[0]
+                  if folder not in folders:folders[folder]={x['full_path']:x for x in client.list_folder(folder)}
+                  ent=folders[folder][path]
+                  assert client.iso_date(ent['LastModified'])==version and int(ent['Size'])==size
+                  with tempfile.TemporaryDirectory()as temp:
+                      ext=Path(path).suffix.upper()
+                      p=Path(temp)/('raw'+ext.lower())
+                      h=client.download(ent,p)['sha256']
+                      assert h==records[path]["source_sha256"] and p.stat().st_size==size and hashlib.sha256(p.read_bytes()).hexdigest()==h
+                      if ext=='.TIF':
+                          im=pyvips.Image.new_from_file(str(p));dims=[im.width,im.height,im.get('n-pages')if im.get_typeof('n-pages')else 1]
+                          assert dims[2]==1
+                      else:dims=None
+                      parts=list(examine(p,ext))
+                      assert parts
+                      hashes=save('proof/'+k,parts)
+                      put('receipt/'+k,dict(wa=wa,path=path,modified=version,size=size,source_sha256=h,proof_hashes=hashes,units=len(parts),dimensions=dims,at=source.now(),original_values_replaced=False))
+                      done+=1
+              except Exception as exc:
+                  failed.append([k,type(exc).__name__])
+              checkpoint()
+          checkpoint()
+          if failed:raise SystemExit(2)
+          PY
