@@ -1,4 +1,4 @@
-name: Check remaining completion summary table columns without repeating verified wells
+name: Check treatment summary columns in remaining report versions on one core
 on:
   push:
     branches: [codex/bcer-all-wells]
@@ -90,15 +90,7 @@ jobs:
                               if not coords:failed.append([h,pg,'empty']);checkpoint();continue
                               key=h+'/'+str(pg)
                               hashes=save('proof/'+key,coords)
-                              put('receipt/'+key,dict(wa=m['wa'],page=pg,source_sha256=h,modified=m['modified'],headers=[t[4]for t in coords if re.search(r'(?i)^(?:treatment|stage|top|base|cluster|perforation|interval|port|date|injection|tracer)s?[:#]?=[page.rect.width,page.rect.height],proof_hashes=hashes,units=len(coords),original_values_replaced=False))
-                              done+=1;checkpoint()
-                  count+=1;checkpoint()
-              except Exception as exc:
-                  failed.append([h,type(exc).__name__]);checkpoint()
-          checkpoint()
-          if failed or done!=42:raise SystemExit(2)
-          PY
-,t[4])][:50],mode=mode,dimensions=[page.rect.width,page.rect.height],proof_hashes=hashes,units=len(coords),original_values_replaced=False))
+                              put('receipt/'+key,dict(wa=m['wa'],page=pg,source_sha256=h,modified=m['modified'],headers=[t[4]for t in coords if re.fullmatch(r'(?i)(?:treatment|stage|top|base|cluster|perforation|interval|port|date|injection|tracer)s?[:#]?',t[4])][:50],mode=mode,dimensions=[page.rect.width,page.rect.height],proof_hashes=hashes,units=len(coords),original_values_replaced=False))
                               done+=1;checkpoint()
                   count+=1;checkpoint()
               except Exception as exc:
