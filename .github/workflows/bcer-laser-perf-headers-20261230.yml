@@ -1,0 +1,98 @@
+name: Reconcile pumpdown and perforation LAS headers with daily records
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-laser-perf-headers-20261230.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-laser-perf-headers-20261230
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+
+      - name: Compare summary tables and unresolved rows
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          from recheck_depth_sources import source, q, support, read, put, save
+          from pathlib import Path
+          import hashlib, os, tempfile, re, subprocess, json
+          import pymupdf as fitz
+          assert len(os.sched_getaffinity(0))==1
+          support.DEST='stage-cluster-rescan/20261230/native-perf-header/'
+          import base64
+          plan=q.absolute('stage-cluster-rescan/20261230/native-perf-header/plan')
+          focus=plan['files']
+          assert len(focus)==82 and len({p for p,_,_ in focus})==82
+          client=source.BCERClient(delay=1.4)
+          if q.paused():raise SystemExit('paused')
+          client.login()
+          done=0;failed=[];folders={}
+          def checkpoint():
+              put('progress',dict(planned=len(focus),done=done,documents=done,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+          checkpoint()
+          for path,stamp,size in focus:
+              if q.paused():break
+              key=hashlib.sha256(path.encode()).hexdigest()
+              try:
+                  assert path.startswith('/WellData/') and path.endswith('.LAS') and '..' not in path and 0<int(size)<310000000
+                  r=read('receipt/'+key)
+                  if r:
+                      assert r['modified']==stamp and r['path']==path
+                      done+=1;continue
+                  folder=path.rsplit('/',1)[0]
+                  if folder not in folders:folders[folder]={x['full_path']:x for x in client.list_folder(folder)}
+                  ent=folders[folder][path]
+                  assert client.iso_date(ent['LastModified'])==stamp and int(ent['Size'])==size
+                  with tempfile.TemporaryDirectory() as temp:
+                      f=Path(temp)/'source.las'
+                      sha=client.download(ent,f)['sha256']
+                      assert f.stat().st_size==size and len(sha)==64
+                      lines=[];channels=[];sec='';rows=0;first=None;last=None;hits=0
+                      with f.open(encoding='latin1') as stream:
+                          for j,x in enumerate(stream,1):
+                              x=x.strip()
+                              if not x:continue
+                              if x.startswith('~'):sec=x[:2].upper();continue
+                              if sec=='~A' and not x.startswith('#'):
+                                  rows+=1
+                                  if first is None:first=x[:150]
+                                  last=x[:150]
+                                  continue
+                              if sec=='~C' and not x.startswith('#'):channels.append(x[:160])
+                              if re.search(r'\b(?:UWI|API|WELL|DATE|STRT|STOP|STEP|RUN|FLD|LIC|PROV|TIME|LOGDATE|TZ|UTC|GMT)\b|frac|perfor|shoot|shot|fire[ds]?|gun|cluster|tracer|inject|inflow|spinner|flow rate|isotope|allocat|fiber|temperature|pressure|stage|treatment|DAS\b|DTS\b|clock|fluid entry|offset well',x,re.I):
+                                  hits+=1
+                                  if len(lines)<150:lines.append([j,sec,x[:300]])
+                      assert hits<=150 and len(channels)<=150 and rows>0
+                      put('receipt/'+key,dict(wa=folder.split('/')[-1],path=path,modified=stamp,size=size,source_sha256=sha,headers=lines,channels=channels,rows=rows,first=first,last=last,original_values_replaced=False))
+                      done+=1
+              except Exception as exc:
+                  import traceback
+                  failed.append([key,type(exc).__name__,traceback.extract_tb(exc.__traceback__)[-1].lineno])
+              if done%4==0 or failed:checkpoint()
+          checkpoint()
+          if failed or done!=len(focus):raise SystemExit(2)
+          PY
