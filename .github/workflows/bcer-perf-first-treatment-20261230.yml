@@ -1,0 +1,104 @@
+name: Distinguish toe opening from actual perforation in first treatments
+on:
+  push:
+    branches: [codex/bcer-all-wells]
+    paths: ['.github/workflows/bcer-perf-first-treatment-20261230.yml']
+  workflow_dispatch:
+concurrency:
+  group: bcer-perf-first-treatment-20261230
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  PYTHONPATH: cloud
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install readers
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -m pip install -q 'pymupdf>=1.25,<2' 'pdfplumber>=0.11.7,<0.12' 'pypdfium2==5.13.0' pillow
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr
+      - name: Compare summary tables and unresolved rows
+        env:
+          BCER_USERNAME: ${{ secrets.BCER_USERNAME }}
+          BCER_PASSWORD: ${{ secrets.BCER_PASSWORD }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN || secrets.TURSO_DATABASE_AUTH_TOKEN || secrets.TURSO_TOKEN || secrets.LIBSQL_AUTH_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+          VIPS_CONCURRENCY: 1
+          OMP_NUM_THREADS: 1
+          OPENBLAS_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
+        run: |
+          taskset -pc "$(python -c 'import os;print(min(os.sched_getaffinity(0)))')" $$ >/dev/null
+          python -u - <<'PY'
+          from recheck_depth_sources import source, q, support, read, put, save
+          from pathlib import Path
+          import hashlib, os, tempfile, re, subprocess, json
+          import pymupdf as fitz
+          assert len(os.sched_getaffinity(0))==1
+          support.DEST='stage-cluster-rescan/20261230/perf-first-treatment/'
+          import base64
+          plan=q.absolute('stage-cluster-rescan/20261229/treatment-cover/plan')
+          assert plan['count']==len(plan['files'])==42
+          look={"eb2b10":[6,7],"a88040":[6,7],"ae3802":[6,7],"2204e2":[6,7],"b551fc":[6,7],"8e8222":[9,11,12],"c29f15":[6,7,8],"482d59":[6,7],"a5696a":[4,5],"eece1e":[43,44]}
+          focus={h:dict(m,pages=look[h[:6]]) for h,m in plan['files'].items() if h[:6] in look}
+          assert len(focus)==len(look)
+          focus=dict(sorted(focus.items(),key=lambda kv:list(look).index(kv[0][:6])))
+          total=sum(map(len,look.values()))
+          plan['files']=focus
+          client=source.BCERClient(delay=1.4)
+          if q.paused():raise SystemExit('paused')
+          client.login()
+          done=0;failed=[];folders={};count=0
+          def checkpoint():
+              put('progress',dict(planned=total,done=done,documents=count,failed=failed,at=source.now(),run=os.environ['GITHUB_RUN_ID']))
+          checkpoint()
+          for h,m in plan['files'].items():
+              if q.paused():break
+              try:
+                  path=m['path'];folder=path.rsplit('/',1)[0]
+                  assert path.startswith('/WellData/') and path.lower().endswith('.pdf') and '..' not in path and '/'+m['wa']+'/' in path
+                  assert 0<int(m['size'])<310000000
+                  needed=[]
+                  for pg in m['pages']:
+                      if read('receipt/'+h+'/'+str(pg)):done+=1
+                      else:needed.append(pg)
+                  if not needed:count+=1;checkpoint();continue
+                  if folder not in folders:folders[folder]={x['full_path']:x for x in client.list_folder(folder)}
+                  ent=folders[folder][path]
+                  assert client.iso_date(ent['LastModified'])==m['modified'] and int(ent['Size'])==int(m['size'])
+                  with tempfile.TemporaryDirectory() as temp:
+                      pdf=Path(temp)/'source.pdf'
+                      assert client.download(ent,pdf)['sha256']==h
+                      with fitz.open(pdf) as doc:
+                          for pg in needed:
+                              if q.paused():raise SystemExit('paused')
+                              page=doc[pg-1]
+                              lo,hi=0,page.rect.height
+                              x0=0 if page.rect.width<page.rect.height else page.rect.width*0.47
+                              clip=fitz.Rect(x0,lo,page.rect.width,hi)&page.rect
+                              pix=page.get_pixmap(matrix=fitz.Matrix(3,3),alpha=False,clip=clip,colorspace=fitz.csGRAY)
+                              from PIL import Image
+                              import io
+                              stream=io.BytesIO()
+                              Image.frombytes("L",(pix.width,pix.height),pix.samples).point(lambda x:255 if x>165 else 0,mode='1').save(stream,format='PNG')
+                              data=stream.getvalue()
+                              digest=hashlib.sha256(data).hexdigest()
+                              enc=base64.b64encode(data).decode()
+                              assert len(enc)<1800000
+                              key=h+'/'+str(pg)
+                              hashes=save('proof/'+key,[[i,enc[i:i+40000]] for i in range(0,len(enc),40000)])
+                              put('receipt/'+key,dict(wa=m['wa'],page=pg,source_sha256=h,modified=m['modified'],bounds=[x0,lo,page.rect.width,hi],crop_sha256=digest,proof_hashes=hashes,original_values_replaced=False))
+                              done+=1;checkpoint()
+                  count+=1;checkpoint()
+              except Exception as exc:
+                  failed.append([h,type(exc).__name__]);checkpoint()
+          checkpoint()
+          if failed or done!=total:raise SystemExit(2)
+          PY
